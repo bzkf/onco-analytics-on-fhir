@@ -25,7 +25,7 @@ services:
       METASTORE_URL: "thrift://hive-metastore:9083"
 
   hive-metastore-db:
-    image: docker.io/library/postgres:18.4@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
+    image: docker.io/library/postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
     ipc: private
     privileged: false
     restart: unless-stopped
@@ -37,7 +37,7 @@ services:
       - hive-metastore-db-data:/var/lib/postgresql:rw
 
   hive-metastore:
-    image: ghcr.io/miracum/util-images/hive-metastore:v1.3.3@sha256:14fbdf84706986894a4dafbf4963147bad6bf5f155ce0381c0292424932bdc50
+    image: ghcr.io/miracum/util-images/hive-metastore:v1.4.5@sha256:b92d2b0127c1c7d1acfe1a50dfa77f91802c14999dc43053c71c9045b4812d98
     ipc: none
     security_opt:
       - "no-new-privileges:true"

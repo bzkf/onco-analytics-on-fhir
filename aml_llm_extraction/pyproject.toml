@@ -6,17 +6,17 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "beautifulsoup4==4.15.0",
-    "boto3==1.43.96",
-    "loguru==0.7.3",
+    "boto3==1.44.4",
+    "loguru==0.8.0",
     "markdownify==1.2.3",
-    "mlflow==3.17.2",
+    "mlflow==3.18.0",
     "openai==2.54.0",
     "openpyxl==3.1.5",
     "pandas==2.3.3",
     "pyarrow==24.0.0",
-    "pydantic==2.13.5",
+    "pydantic==2.14.3",
     "pyyaml==6.0.3",
-    "ruff==0.16.8",
+    "ruff==0.17.5",
 ]
 
 [project.scripts]

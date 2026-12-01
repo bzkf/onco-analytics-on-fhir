@@ -107,7 +107,7 @@ stream-processors:
         image:
           registry: ghcr.io
           repository: miracum/kafka-fhir-to-server
-          tag: v3.1.2@sha256:9681053561972d706f195f194288839d0d1bd9dee857e17dbc7dc9467bf79fd0
+          tag: v3.2.1@sha256:fd3b026dc1a067a562df3cbb6a36b404a43a8a79ed290ddae15708c184dd6f8e
           pullPolicy: IfNotPresent
         env:
           - name: FHIR_URL
