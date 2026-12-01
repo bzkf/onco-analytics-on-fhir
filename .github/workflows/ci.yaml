@@ -23,7 +23,7 @@ env:
 jobs:
   build-analytics-on-fhir-image:
     name: build analytics-on-fhir container image
-    uses: miracum/.github/.github/workflows/standard-build.yaml@43926b6aa69b5a63e15378200f698ce8cfeefc88 # v1.29.3
+    uses: miracum/.github/.github/workflows/standard-build.yaml@b1cdbae2ba7b6c3603b4f4f700a31053a84fb058 # v1.33.0
     permissions:
       contents: write
       id-token: write
@@ -38,7 +38,7 @@ jobs:
 
   build-aml-llm-extraction-image:
     name: build aml-llm-extraction container image
-    uses: miracum/.github/.github/workflows/standard-build.yaml@43926b6aa69b5a63e15378200f698ce8cfeefc88 # v1.29.3
+    uses: miracum/.github/.github/workflows/standard-build.yaml@b1cdbae2ba7b6c3603b4f4f700a31053a84fb058 # v1.33.0
     permissions:
       contents: write
       id-token: write
@@ -68,13 +68,13 @@ jobs:
 
       - name: Install uv
         # zizmor: ignore[cache-poisoning] false positive, the cache is disabled for tag (release) builds via the startsWith check below
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           activate-environment: true
           working-directory: .
           enable-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
-      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version-file: ".java-version"
@@ -101,7 +101,7 @@ jobs:
       - build-analytics-on-fhir-image
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit # change to 'egress-policy: block' after couple of runs
 
@@ -118,7 +118,7 @@ jobs:
           docker info -f '{{ .DriverStatus }}'
 
       - name: Free disk space
-        uses: endersonmenezes/free-disk-space@8b8cd4e2277836962939a8f3b4ea0ee4bc006156 # v4.0.1
+        uses: endersonmenezes/free-disk-space@8ffcdf1b35c974f0b10496711e9a22bcb0ff3790 # v4.0.2
         with:
           remove_android: true
           remove_dotnet: true
@@ -232,7 +232,7 @@ jobs:
             docker-compose/compose-logs.txt
 
   lint:
-    uses: miracum/.github/.github/workflows/standard-lint.yaml@43926b6aa69b5a63e15378200f698ce8cfeefc88 # v1.29.3
+    uses: miracum/.github/.github/workflows/standard-lint.yaml@b1cdbae2ba7b6c3603b4f4f700a31053a84fb058 # v1.33.0
     permissions:
       contents: read
       pull-requests: write
