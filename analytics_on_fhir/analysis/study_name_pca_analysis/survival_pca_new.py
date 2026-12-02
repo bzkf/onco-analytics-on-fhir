@@ -33,12 +33,6 @@ DIR_PCA = Path(
     "/home/coder/git/onco-analytics-on-fhir/analytics_on_fhir/analysis/"
     "study_name_pca_analysis/pca1_data_allsites"
 )
-# To do: das hier funktioniert eh nicht weil wir unterschiedliche zufalls-hashes nicht zusammenbringen
-# deshalb hier austauschen mit DIR PCA sobald neue Daten da sind, die wir aktuell extrahieren
-DIR_ALL_OBDS = Path(
-    "/home/coder/git/onco-analytics-on-fhir/analytics_on_fhir/analysis/"
-    "all_obds_patients_analysis/all_obds_data_allsites"
-)
 
 pca_base_config = {
     "obds": {
@@ -67,13 +61,14 @@ pca_base_config = {
 
 
 paths = build_all_obds_paths(base_dir=DIR_PCA, config=pca_base_config, sites=sites)
-dfs = {key: load_multisite_parquets_from_paths(paths[key]) for key in pca_base_config.keys()}
+dfs = {key: load_multisite_parquets_from_paths(paths[key]) for key in pca_base_config}
 
 # Pre-Processing PCA: Metastasen-Spalten entfernen, weil die exploden das dataset
-df_obds_raw = dfs["obds"]
-df_obds_pre = df_obds_raw.loc[
-    :, ~df_obds_raw.columns.str.contains("metastasis", case=False, na=False)
-]
+# df_obds_raw = dfs["obds"]
+# df_obds_pre = df_obds_raw.loc[
+#     :, ~df_obds_raw.columns.str.contains("metastasis", case=False, na=False)
+# ]
+df_obds_pre = dfs["obds"]
 
 # TNM-M FILTER - weil hier andere Jahrgänge mit drin sind
 df_tnm_m = dfs["tnm_m"]
@@ -110,42 +105,14 @@ report["C61 patients"] = (df_join["icd10_code"] == "C61").sum()
 
 # 4. FOLLOW-UP ZEITEN VERLÄNGERN
 if EXTEND_FOLLOWUP:
-    # Lade Progressions aus All-OBDS Ordner - TO DO - delete, use PCA folder later with new data
-    obds_ext_config = {
+    # Lade alles aus dem PCA Ordner
+    pca_ext_config = {
         "progressions": {
             "file": "df_progressions_deidentified.parquet",
             "subdir": "parquet",
             "date_col": "months_between_asserted_effective_dateTime",
             "output_col": "progression_months",
-        }
-    }
-    paths_obds = build_all_obds_paths(base_dir=DIR_ALL_OBDS, config=obds_ext_config, sites=sites)
-    dfs_obds = {key: load_multisite_parquets_from_paths(paths_obds[key]) for key in obds_ext_config}
-
-    df_prog = dfs_obds["progressions"]
-    df_prog = df_prog[df_prog["icd10_code"] == "C61"]
-    dfs_obds["progressions"] = df_prog
-
-    # Hash check - ist aktuell null weil unterschiedl. zufalls hash wert
-    print("\n" + "=" * 50)
-    print("HASH MATCHING CHECK (PCA Cohort vs. All-OBDS Progressions)")
-    print("=" * 50)
-
-    join_pats = set(df_join["patient_resource_id_hash"].dropna())
-    prog_pats = set(df_prog["patient_resource_id_hash"].dropna())
-    print(f"Unique Patients in PCA Cohort:     {len(join_pats):,}")
-    print(f"Unique Patients in Progressions:   {len(prog_pats):,}")
-    print(f"--> MATCHING PATIENTS:             {len(join_pats & prog_pats):,}")
-
-    join_conds = set(df_join["condition_id_hash"].dropna())
-    prog_conds = set(df_prog["condition_id_hash"].dropna())
-    print(f"\nUnique Conditions in PCA Cohort:   {len(join_conds):,}")
-    print(f"Unique Conditions in Progressions: {len(prog_conds):,}")
-    print(f"--> MATCHING CONDITIONS:           {len(join_conds & prog_conds):,}")
-    print("=" * 50 + "\n")
-
-    # Lade den Rest aus dem PCA Ordner
-    pca_ext_config = {
+        },
         "tnm_t": {
             "file": "df_t_tnm_deidentified.parquet",
             "subdir": "parquet",
@@ -198,13 +165,28 @@ if EXTEND_FOLLOWUP:
     paths_pca = build_all_obds_paths(base_dir=DIR_PCA, config=pca_ext_config, sites=sites)
     dfs_pca = {key: load_multisite_parquets_from_paths(paths_pca[key]) for key in pca_ext_config}
 
-    extension_config = {**obds_ext_config, **pca_ext_config}
-    dfs_ext = {**dfs_obds, **dfs_pca}
+    df_prog = dfs_pca["progressions"]
+    print("\n" + "=" * 50)
+    print("HASH MATCHING CHECK (PCA Cohort vs. PCA Progressions)")
+    print("=" * 50)
+
+    join_pats = set(df_join["patient_resource_id_hash"].dropna())
+    prog_pats = set(df_prog["patient_resource_id_hash"].dropna())
+    print(f"Unique Patients in PCA Cohort:     {len(join_pats):,}")
+    print(f"Unique Patients in Progressions:   {len(prog_pats):,}")
+    print(f"--> MATCHING PATIENTS:             {len(join_pats & prog_pats):,}")
+
+    join_conds = set(df_join["condition_id_hash"].dropna())
+    prog_conds = set(df_prog["condition_id_hash"].dropna())
+    print(f"\nUnique Conditions in PCA Cohort:   {len(join_conds):,}")
+    print(f"Unique Conditions in Progressions: {len(prog_conds):,}")
+    print(f"--> MATCHING CONDITIONS:           {len(join_conds & prog_conds):,}")
+    print("=" * 50 + "\n")
 
     df_join, ext_records_count = extend_followup_times(
         df_join=df_join,
-        extension_dfs=dfs_ext,
-        extension_config=extension_config,
+        extension_dfs=dfs_pca,
+        extension_config=pca_ext_config,
         df_tnm_m=dfs["tnm_m"],
     )
 
@@ -221,9 +203,43 @@ if "gleason_score" in df_join.columns:
 
     df_join = df_join.dropna(subset=["gleason_score"])
 
+# 4 Kombinatorische Gruppen (Age x Grade) VOR survival cohort filter
+conditions = [
+    (df_join["age_at_diagnosis"] < 65) & (df_join["gleason_score"] >= 8),
+    (df_join["age_at_diagnosis"] < 65) & (df_join["gleason_score"] < 8),
+    (df_join["age_at_diagnosis"] >= 65) & (df_join["gleason_score"] >= 8),
+    (df_join["age_at_diagnosis"] >= 65) & (df_join["gleason_score"] < 8),
+]
+df_join["cohort_control_4_groups"] = np.select(conditions, [1, 2, 3, 4], default=np.nan)
+
+# Print counts für die 4 Gruppen
+print("\n" + "=" * 30)
+print("Distribution of 4-Groups before filtering survival cohort, after removing missing gleason:")
+print("=" * 30)
+group_map = {
+    1: "young_high_grade",
+    2: "young_low_grade",
+    3: "old_high_grade",
+    4: "old_low_grade",
+    np.nan: "unclassified",
+}
+counts = df_join["cohort_control_4_groups"].value_counts(dropna=False)
+for group_id, count in counts.items():
+    label = group_map.get(group_id, "unknown")
+    print(f"Group {group_id} ({label}): {count:,} patients")
+print("=" * 30 + "\n")
+
 # 5. FINALE KAPLAN-MEIER KOHORTE FILTERN
 df_km, exclusion_counts = finalize_km_cohort(df_join)
 report.update(exclusion_counts)
+
+
+# ÜBERSCHREIBEN DES COHORT FLAGS
+# 1 = young high grade (Alter < 65 UND Gleason >= 8)
+# 0 = alle anderen (Control)
+df_km["cohort_flag"] = np.where(
+    (df_km["age_at_diagnosis"] < 65) & (df_km["gleason_score"] >= 8), 1, 0
+)
 
 report["Deceased patients (event=1)"] = df_km["event"].sum()
 report["Censored patients (event=0) with follow-up information"] = (df_km["event"] == 0).sum()
@@ -244,6 +260,48 @@ summary = pd.DataFrame.from_dict(report, orient="index", columns=["count"])
 summary["pct"] = summary["count"] / report["Patients after join with follow-up data"] * 100
 print(summary)
 
+# median follow up
+print("\n" + "=" * 50)
+print("MEDIAN FOLLOW-UP TIME")
+print("=" * 50)
+
+fup_all = median_iqr(df_km["survival_time_months"])
+print(
+    f"Overall median follow-up: {fup_all['median']:.1f} months (IQR: {fup_all['q1']:.1f} - {fup_all['q3']:.1f})"
+)
+
+fup_cohort = median_iqr(df_km[df_km["cohort_flag"] == 1]["survival_time_months"])
+print(
+    f"Cohort median follow-up:  {fup_cohort['median']:.1f} months (IQR: {fup_cohort['q1']:.1f} - {fup_cohort['q3']:.1f})"
+)
+
+fup_control = median_iqr(df_km[df_km["cohort_flag"] == 0]["survival_time_months"])
+print(
+    f"Control median follow-up: {fup_control['median']:.1f} months (IQR: {fup_control['q1']:.1f} - {fup_control['q3']:.1f})"
+)
+print("=" * 50 + "\n")
+
+# MEDIAN AGE KM COHORT BERECHNEN
+print("\n" + "=" * 50)
+print("MEDIAN AGE AT DIAGNOSIS")
+print("=" * 50)
+
+age_all = median_iqr(df_km["age_at_diagnosis"])
+print(
+    f"Overall median age: {age_all['median']:.1f} years (IQR: {age_all['q1']:.1f} - {age_all['q3']:.1f})"
+)
+
+age_cohort = median_iqr(df_km[df_km["cohort_flag"] == 1]["age_at_diagnosis"])
+print(
+    f"Cohort median age:  {age_cohort['median']:.1f} years (IQR: {age_cohort['q1']:.1f} - {age_cohort['q3']:.1f})"
+)
+
+age_control = median_iqr(df_km[df_km["cohort_flag"] == 0]["age_at_diagnosis"])
+print(
+    f"Control median age: {age_control['median']:.1f} years (IQR: {age_control['q1']:.1f} - {age_control['q3']:.1f})"
+)
+print("=" * 50 + "\n")
+
 LEFT_STEPS = [
     f"Initial tumor records (diagnosis year {ASSERTED_MIN} - {ASSERTED_MAX})",
     "Patients after first-tumor selection",
@@ -259,7 +317,7 @@ CENTER_STEPS = [
     "Excluded: survival time missing",
     "Excluded: survival time >100 years",
     "Excluded: negative survival time",
-    "Excluded: discordant mortality records (vital_status code = L after is_deceased=True)",
+    "Excluded: discordant mortality records \n(vital_status code = L after is_deceased=True)",
     "Kaplan-Meier eligible cohort",
 ]
 
@@ -278,7 +336,7 @@ target_m_stages = ["M0", "M1a", "M1b", "M1c"]
 df_tnm_m = dfs["tnm_m"]
 df_tnm_m_filt = df_tnm_m[df_tnm_m["m_tnm_clean"].isin(target_m_stages)].copy()
 
-# EIN M-stage pro Patient (0–4 Monate nach Diagnose)
+# EIN/erstes M-stage pro Patient (0–4 Monate nach Diagnose)
 df_tnm_unique = (
     df_tnm_m_filt[
         (df_tnm_m_filt["months_between_asserted_m_tnm_date"] >= 0)
@@ -314,6 +372,24 @@ conditions = [
     (df_km_met["age_at_diagnosis"] >= 65) & (df_km_met["gleason_score"] < 8),
 ]
 df_km_met["cohort_control_4_groups"] = np.select(conditions, [1, 2, 3, 4], default=np.nan)
+
+# Print counts für die 4 Gruppen
+print("\n" + "=" * 30)
+print("Distribution of 4-Groups:")
+print("=" * 30)
+group_map = {
+    1: "young_high_grade",
+    2: "young_low_grade",
+    3: "old_high_grade",
+    4: "old_low_grade",
+    np.nan: "unclassified",
+}
+counts = df_km_met["cohort_control_4_groups"].value_counts(dropna=False)
+for group_id, count in counts.items():
+    label = group_map.get(group_id, "unknown")
+    print(f"Group {group_id} ({label}): {count:,} patients")
+print("=" * 30 + "\n")
+
 
 # Table One erstellen
 cols_to_analyze = ["age_at_diagnosis", "gleason_score", "asserted_year", "year_bin", "m_tnm_clean"]
@@ -352,37 +428,38 @@ km_lifeline(
     title=f"C61 OS Cohort vs Control, diagnosis year {ASSERTED_MIN}-{ASSERTED_MAX}, {sites}",
     stat=True,
     show_stat=True,
+    xlim=(0, 109),
 )
 
-# Survival by Era (Diagnosis Years) + asserted_year
-cat_names_year_bin = [
-    (label, label) for label in labels if label in df_km_met["year_bin"].unique().astype(str)
-]
-km_lifeline(
-    data=df_km_met,
-    event_col="event",
-    time_col="survival_time_months",
-    cat_col="year_bin",
-    cat_names=cat_names_year_bin,
-    title=f"OS by Era (Diagnosis Years), {sites}",
-    stat=True,
-    show_stat=True,
-)
+# # Survival by Era (Diagnosis Years) + asserted_year
+# cat_names_year_bin = [
+#     (label, label) for label in labels if label in df_km_met["year_bin"].unique().astype(str)
+# ]
+# km_lifeline(
+#     data=df_km_met,
+#     event_col="event",
+#     time_col="survival_time_months",
+#     cat_col="year_bin",
+#     cat_names=cat_names_year_bin,
+#     title=f"OS by Era (Diagnosis Years), {sites}",
+#     stat=True,
+#     show_stat=True,
+# )
 
-# single years
-years_in_data = sorted(df_km_met["asserted_year"].dropna().unique())
-cat_names_asserted_years = [(year, str(int(year))) for year in years_in_data]
-km_lifeline(
-    data=df_km_met,
-    event_col="event",
-    time_col="survival_time_months",
-    cat_col="asserted_year",
-    cat_names=cat_names_asserted_years,
-    title=f"OS by Era (Diagnosis Years), {sites}",
-    stat=True,
-    show_stat=True,
-    xlim=(0, 85),
-)
+# # single years
+# years_in_data = sorted(df_km_met["asserted_year"].dropna().unique())
+# cat_names_asserted_years = [(year, str(int(year))) for year in years_in_data]
+# km_lifeline(
+#     data=df_km_met,
+#     event_col="event",
+#     time_col="survival_time_months",
+#     cat_col="asserted_year",
+#     cat_names=cat_names_asserted_years,
+#     title=f"OS by Era (Diagnosis Years), {sites}",
+#     stat=True,
+#     show_stat=True,
+#     xlim=(0, 85),
+# )
 
 # Survival by 4-Groups
 df_km_4g = df_km_met.dropna(subset=["cohort_control_4_groups"]).copy()
@@ -400,7 +477,7 @@ km_lifeline(
     title=f"C61 OS 4-Groups, diagnosis year {ASSERTED_MIN}-{ASSERTED_MAX}, {sites}",
     stat=True,
     show_stat=True,
-    xlim=(0, 85),
+    xlim=(0, 109),
 )
 
 

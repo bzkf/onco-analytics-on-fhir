@@ -1,16 +1,18 @@
 # provided by Johannes Meier, UKR
-# extended by Jasmin Ziegler
+# extended by Jasmin Ziegler, UKER
 
 from functools import reduce
 
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
+import matplotlib.ticker as ticker
 import numpy as np
 import pandas as pd
 from lifelines import KaplanMeierFitter
 from lifelines.plotting import add_at_risk_counts
 from lifelines.statistics import logrank_test
 from matplotlib.patches import FancyBboxPatch
+from matplotlib.ticker import MultipleLocator
 
 
 def bonferroni_correction(p_value, number_tests, alpha=[0.05, 0.01, 0.001]):
@@ -133,6 +135,10 @@ def km_lifeline(
     xlim=None,  # für 5y/10y "zoom" bzw Achse abschneiden
     ax=None,
     show_plot=True,
+    legend_loc=None,
+    legend_bbox=None,
+    use_midline_decimal=False,  # for lancet
+    x_axis_tix=12,  # 12 months but for larger plots use larger value
 ):
 
     if ax is None:
@@ -186,7 +192,12 @@ def km_lifeline(
         print(
             f"[KM Median] Overall: {f'{med:.1f} months' if med != float('inf') else 'Not reached (inf)'}"
         )
-        for label, m in [("1-Year OS", 12), ("3-Year OS", 36), ("5-Year OS", 60)]:
+        for label, m in [
+            ("1-Year OS", 12),
+            ("3-Year OS", 36),
+            ("5-Year OS", 60),
+            ("10-Year OS", 120),
+        ]:
             if m <= kmf.timeline.max():
                 rate = kmf.survival_function_at_times(m).values[0]
                 print(f"  {label}: {rate * 100:.1f}%")
@@ -224,10 +235,15 @@ def km_lifeline(
 
             kmf = KaplanMeierFitter()
 
+            final_label = f"{label} n={len(subset)} ({len(subset) / total_n * 100:.1f}%)"
+
+            if use_midline_decimal:
+                final_label = final_label.replace(".", "·")
+
             kmf.fit(
                 durations=subset[time_col],
                 event_observed=subset[event_col],
-                label=f"{label} n={len(subset)} ({len(subset) / total_n:.1%})",
+                label=final_label,
             )
 
             color = color_list[idx] if color_list is not None else None
@@ -247,7 +263,12 @@ def km_lifeline(
             print(
                 f"[KM Median] {label}: {f'{med:.1f} months' if med != float('inf') else 'Not reached (inf)'}"
             )
-            for label, m in [("1-Year OS", 12), ("3-Year OS", 36), ("5-Year OS", 60)]:
+            for label, m in [
+                ("1-Year OS", 12),
+                ("3-Year OS", 36),
+                ("5-Year OS", 60),
+                ("10-Year OS", 120),
+            ]:
                 if m <= kmf.timeline.max():
                     rate = kmf.survival_function_at_times(m).values[0]
                     print(f"  {label}: {rate * 100:.1f}%")
@@ -269,10 +290,13 @@ def km_lifeline(
 
         # show only if exactly 2 groups
         if show_stat and len(cat_names) == 2:
+            p_val_str = f"{results[0]:.4e}"
+            if use_midline_decimal:
+                p_val_str = p_val_str.replace(".", "·")
             ax.text(
                 0.95,
                 0.85,
-                f"Log-rank: {symbol}\np = {results[0]:.4e}",
+                f"Log-rank: {symbol}\np = {p_val_str}",
                 transform=ax.transAxes,
                 fontsize=9,
                 verticalalignment="top",
@@ -295,6 +319,18 @@ def km_lifeline(
     else:
         ax.set_ylim(0, 1.02)
 
+    ax.xaxis.set_major_locator(MultipleLocator(x_axis_tix))
+
+    if use_midline_decimal:
+        # Y-Achse: 1 Nachkommastelle (z.B. 0.2 -> 0·2)
+        ax.yaxis.set_major_formatter(
+            ticker.FuncFormatter(lambda x, pos: f"{x:.1f}".replace(".", "·"))
+        )
+        # X-Achse: Smart-Formatierung, die trailing Zeros bei Integern abschneidet
+        ax.xaxis.set_major_formatter(
+            ticker.FuncFormatter(lambda x, pos: f"{x:g}".replace(".", "·"))
+        )
+
     ax.grid(
         True,
         which="both",
@@ -306,11 +342,21 @@ def km_lifeline(
         ax.set_title(title)
 
     if cat_col is not None:
-        ax.legend(loc="best")
+        if legend_loc is not None:
+            if legend_bbox is not None:
+                ax.legend(loc=legend_loc, bbox_to_anchor=legend_bbox, framealpha=0.9)
+            else:
+                ax.legend(loc=legend_loc, framealpha=0.9)
+        else:
+            ax.legend(loc="best", framealpha=0.9)
 
     # risk table
     if len(kmfs) > 0:
-        add_at_risk_counts(*kmfs, ax=ax)
+        # Aktuelle Ticks im sichtbaren xlim-Bereich ermitteln
+        xmin, xmax = ax.get_xlim()
+        xticks = [tick for tick in ax.get_xticks() if xmin <= tick <= xmax]
+
+        add_at_risk_counts(*kmfs, ax=ax, xticks=xticks)
 
     if show_plot:
         plt.show()
@@ -333,7 +379,7 @@ def median_iqr(x):
 def plot_survival_cohort(
     summary,
     asserted_year=None,
-    title="survival cohort",
+    title=None,
     left_steps=[],
     right_steps=[],
     center_steps=[],
@@ -378,7 +424,7 @@ def plot_survival_cohort(
             (cx - width / 2, cy - height / 2),
             width,
             height,
-            boxstyle="round,pad=0.01",
+            boxstyle="square,pad=0.01",
             fc=c["fc"],
             ec=c["ec"],
             linewidth=1.2,
@@ -392,7 +438,7 @@ def plot_survival_cohort(
             text,
             ha="center",
             va="center",
-            fontsize=8.5,
+            fontsize=10,
             linespacing=1.4,
             transform=ax.transAxes,
             clip_on=False,
@@ -457,13 +503,21 @@ def plot_survival_cohort(
     for i, (step, y) in enumerate(zip(right_steps, y_right)):
         draw_box(ax, X_RIGHT, y, f"{step}\nN={get(step):,}", style="right", width=BOX_W_SIDE)
         if i < len(right_steps) - 1:
-            arrow(
-                ax,
+            # Berechne die vertikale Mitte zwischen den beiden Boxen
+            plus_y = (y + y_right[i + 1]) / 2
+
+            # Füge ein großes, fettes Plus-Zeichen hinzu
+            ax.text(
                 X_RIGHT,
-                y - BOX_H / 2,
-                X_RIGHT,
-                y_right[i + 1] + BOX_H / 2,
+                plus_y,
+                "+",
+                ha="center",
+                va="center",
+                fontsize=20,
+                fontweight="bold",
                 color=COLORS["right"]["ec"],
+                transform=ax.transAxes,
+                clip_on=False,
             )
 
     join_step = center_steps[0]
@@ -622,7 +676,8 @@ def plot_survival_cohort(
     ax.set_ylim(lowest_y - 0.15, 1)
 
     # legend
-    ax.set_title(title, fontsize=13, fontweight="bold", pad=12)
+    if title is not None:
+        ax.set_title(title, fontsize=13, fontweight="bold", pad=12)
     legend_patches = [
         mpatches.Patch(fc=COLORS["left"]["fc"], ec=COLORS["left"]["ec"], label="Tumor records"),
         mpatches.Patch(
@@ -843,7 +898,7 @@ def finalize_km_cohort(df_join: pd.DataFrame):
         & (df["death_time"] < df["followup_time"])
     )
     excl_key = (
-        "Excluded: discordant mortality records (vital_status code = L after is_deceased=True)"
+        "Excluded: discordant mortality records \n(vital_status code = L after is_deceased=True)"
     )
     exclusion_report[excl_key] = discordant_mask.sum()
 

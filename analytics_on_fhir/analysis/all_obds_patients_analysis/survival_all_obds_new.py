@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from IPython.display import display
+from lifelines import KaplanMeierFitter
 
 from analytics_on_fhir.analysis.utils.load_multisite_parquets import (
     build_all_obds_paths,
@@ -22,7 +22,7 @@ from analytics_on_fhir.analysis.utils.survival_utils import (
 # 1. KONFIGURATION
 report = {}
 sites = "UKER, TUM, UKA, LMU, UKR, UKW"
-ASSERTED_MIN, ASSERTED_MAX = 1970, 2026
+ASSERTED_MIN, ASSERTED_MAX = 2017, 2026
 EXTEND_FOLLOWUP = True
 
 BASE_DIR = Path(
@@ -85,7 +85,9 @@ df_obds_clean, df_obds_first_tumor = load_and_clean_base_data(
     target_entities=target_entities,
 )
 
-report[f"Initial records (diagnosis year ≥ {ASSERTED_MIN})"] = df_obds_clean.shape[0]
+report[
+    f"Initial records from 20 most prevalent tumor entities \n(diagnosis year ≥ {ASSERTED_MIN})"
+] = df_obds_clean.shape[0]
 report["Patients after first-tumor selection"] = df_obds_first_tumor.shape[0]
 
 # 3. VITALSTATUS & JOIN
@@ -198,18 +200,29 @@ CENTER_STEPS = [
     "Excluded: missing survival time",
     "Excluded: survival time >100 years",
     "Excluded: negative survival time",
-    "Excluded: discordant mortality records (vital_status code = L after is_deceased=True)",
+    "Excluded: discordant mortality records \n(vital_status code = L after is_deceased=True)",
     "Kaplan-Meier eligible cohort",
 ]
 
 plot_survival_cohort(
     summary,
-    title=f"Top-20 Survival Cohort: {sites} - diagnoses ≥ {ASSERTED_MIN}",
+    # title=f"Top-20 Survival Cohort: {sites} - diagnoses ≥ {ASSERTED_MIN}",
     left_steps=LEFT_STEPS,
     right_steps=RIGHT_STEPS,
     center_steps=CENTER_STEPS,
     cohort_control=False,
 )
+
+# GENDER STATISTICS
+print("\n--- Gender Distribution in Final Cohort ---")
+gender_counts = df_km["gender"].fillna("missing").value_counts(dropna=False)
+print(gender_counts)
+
+gender_pct = (
+    df_km["gender"].fillna("missing").value_counts(dropna=False, normalize=True) * 100
+).round(1)
+gender_stats = pd.DataFrame({"Count": gender_counts, "Percent %": gender_pct})
+print(gender_stats)
 
 # 7. FOLLOW-UP STATISTIKEN (MEDIAN IQR)
 followup_stats = {
@@ -237,7 +250,7 @@ followup_table["group"] = pd.Categorical(
 )
 followup_table = followup_table.sort_values("group")
 print("\n--- Follow-up Statistics ---")
-display(followup_table)
+print(followup_table)
 
 
 # 8. KAPLAN-MEIER PLOTS
@@ -248,10 +261,11 @@ km_lifeline(
     time_col="survival_time_months",
     cat_col="gender",
     cat_names=[("male", "Male"), ("female", "Female")],
-    title=f"10-year Survival by Gender, diagnoses ≥ {ASSERTED_MIN}, {sites}",
+    # title=f"10-year Survival by Gender, diagnoses ≥ {ASSERTED_MIN}, {sites}",
     stat=True,
     show_stat=True,
     xlim=(0, 121),
+    use_midline_decimal=True,
 )
 # Gender no lim
 km_lifeline(
@@ -260,68 +274,109 @@ km_lifeline(
     time_col="survival_time_months",
     cat_col="gender",
     cat_names=[("male", "Male"), ("female", "Female")],
-    title=f"Overall Survival by Gender, diagnoses ≥ {ASSERTED_MIN}, {sites}",
+    # title=f"Overall Survival by Gender, diagnoses ≥ {ASSERTED_MIN}, {sites}",
     stat=True,
     show_stat=True,
+    xlim=(0, 401),
+    use_midline_decimal=True,
+    x_axis_tix=50,
 )
 
-# Top 1-10 Entitäten Plot
-top10_entities = df_km["entity_or_parent"].value_counts().head(10).index.tolist()
-cat_names_1_10 = [(entity, entity) for entity in top10_entities]
-# 10y lim
+# Divide 20 Entities in 10 best prognosis and 10 worst prognosis
+# calculate 5y survival for sorting
+# Alle Top 20 Entitäten ermitteln
+top20_entities = df_km["entity_or_parent"].value_counts().head(20).index.tolist()
+
+# 5-Jahres-Überleben (60 Monate) für jede Entität berechnen, um sie zu sortieren
+entity_survival_rates = {}
+kmf_sort = KaplanMeierFitter()
+
+for entity in top20_entities:
+    mask = df_km["entity_or_parent"] == entity
+    T = df_km.loc[mask, "survival_time_months"]
+    E = df_km.loc[mask, "event"]
+
+    kmf_sort.fit(T, event_observed=E)
+    # Überlebenswahrscheinlichkeit bei exakt 60 Monaten (5 Jahre) abrufen
+    surv_at_60 = kmf_sort.predict(60)
+    entity_survival_rates[entity] = surv_at_60
+
+# Entitäten absteigend nach 5-Jahres-Überleben sortieren (Beste zuerst)
+sorted_entities = sorted(
+    entity_survival_rates.keys(), key=lambda x: entity_survival_rates[x], reverse=True
+)
+
+# in "Best 10" und "Worst 10" splitten
+best_10_entities = sorted_entities[:10]
+worst_10_entities = sorted_entities[10:]
+
+print("Best 10 Prognosis Entities (sorted):", best_10_entities)
+print("Worst 10 Prognosis Entities (sorted):", worst_10_entities)
+
+
+# PLOT 1: BEST 10 SURVIVORS
+cat_names_best = [(entity, entity) for entity in best_10_entities]
+
 km_lifeline(
-    data=df_km[df_km["entity_or_parent"].isin(top10_entities)],
+    data=df_km[df_km["entity_or_parent"].isin(best_10_entities)],
     event_col="event",
     time_col="survival_time_months",
     cat_col="entity_or_parent",
-    cat_names=cat_names_1_10,
-    title=f"10-year Survival by Top 1-10 Tumor Entities, diagnoses ≥ {ASSERTED_MIN}, {sites}",
+    cat_names=cat_names_best,
+    # title=f"10-year Survival by 10 Best Prognosis Entities, diagnoses ≥ {ASSERTED_MIN}, {sites}",
     stat=True,
     show_stat=False,
     fig_size=(12, 8),
     xlim=(0, 121),
+    use_midline_decimal=True,
 )
-# no lim
+
 km_lifeline(
-    data=df_km[df_km["entity_or_parent"].isin(top10_entities)],
+    data=df_km[df_km["entity_or_parent"].isin(best_10_entities)],
     event_col="event",
     time_col="survival_time_months",
     cat_col="entity_or_parent",
-    cat_names=cat_names_1_10,
-    title=f"Overall Survival by Top 1-10 Tumor Entities, diagnoses ≥ {ASSERTED_MIN}, {sites}",
+    cat_names=cat_names_best,
+    # title=f"Overall Survival by 10 Best Prognosis Entities, diagnoses ≥ {ASSERTED_MIN}, {sites}",
     stat=True,
     show_stat=False,
     fig_size=(12, 8),
+    xlim=(0, 401),
+    use_midline_decimal=True,
+    x_axis_tix=50,
 )
 
 
-# Top 11-20 Entitäten Plot
-top11_20_entities = df_km["entity_or_parent"].value_counts().iloc[10:20].index.tolist()
-cat_names_11_20 = [(entity, entity) for entity in top11_20_entities]
+# PLOT 2: WORST 10 SURVIVORS
+cat_names_worst = [(entity, entity) for entity in worst_10_entities]
 
 km_lifeline(
-    data=df_km[df_km["entity_or_parent"].isin(top11_20_entities)],
+    data=df_km[df_km["entity_or_parent"].isin(worst_10_entities)],
     event_col="event",
     time_col="survival_time_months",
     cat_col="entity_or_parent",
-    cat_names=cat_names_11_20,
-    title=f"10-year Survival by Top 11-20 Tumor Entities, diagnoses ≥ {ASSERTED_MIN}, {sites}",
+    cat_names=cat_names_worst,
+    # title=f"10-year Survival by 10 Worst Prognosis Entities, diagnoses ≥ {ASSERTED_MIN}, {sites}",
     stat=True,
     show_stat=False,
     fig_size=(12, 8),
     xlim=(0, 121),
+    use_midline_decimal=True,
 )
-# no lim
+
 km_lifeline(
-    data=df_km[df_km["entity_or_parent"].isin(top11_20_entities)],
+    data=df_km[df_km["entity_or_parent"].isin(worst_10_entities)],
     event_col="event",
     time_col="survival_time_months",
     cat_col="entity_or_parent",
-    cat_names=cat_names_11_20,
-    title=f"Overall Survival by Top 11-20 Tumor Entities, diagnoses ≥ {ASSERTED_MIN}, {sites}",
+    cat_names=cat_names_worst,
+    # title=f"Overall Survival by 10 Worst Prognosis Entities, diagnoses ≥ {ASSERTED_MIN}, {sites}",
     stat=True,
     show_stat=False,
     fig_size=(12, 8),
+    xlim=(0, 401),
+    use_midline_decimal=True,
+    x_axis_tix=50,
 )
 
 
@@ -367,10 +422,12 @@ km_lifeline(
     time_col="survival_time_months",
     cat_col="m_tnm_grouped",
     cat_names=cat_names_m,
-    title=f"10y by Metastasis Stage (TNM-M) up to 3 months, diagnoses ≥ {ASSERTED_MIN}, {sites}",
+    # title=f"10y by Metastasis Stage (TNM-M) up to 3 months, diagnoses ≥ {ASSERTED_MIN}, {sites}",
     stat=True,
     show_stat=True,
     xlim=(0, 121),
+    legend_loc="upper right",
+    use_midline_decimal=True,
 )
 
 km_lifeline(
@@ -379,7 +436,109 @@ km_lifeline(
     time_col="survival_time_months",
     cat_col="m_tnm_grouped",
     cat_names=cat_names_m,
-    title=f"OS by Metastasis Stage (TNM-M) up to 3 months, diagnoses ≥ {ASSERTED_MIN}, {sites}",
+    # title=f"OS by Metastasis Stage (TNM-M) up to 3 months, diagnoses ≥ {ASSERTED_MIN}, {sites}",
     stat=True,
     show_stat=True,
+    xlim=(0, 401),
+    use_midline_decimal=True,
+    x_axis_tix=50,
 )
+
+# experimental
+# hard coded - improve later
+import numpy as np
+import pandas as pd
+from scipy.stats import spearmanr, wilcoxon
+
+# SENSITIVITY ANALYSIS: STRICT VS EXPANDED
+print("\n" + "=" * 50)
+print("STATISTICAL COMPARISON: STRICT VS EXPANDED (5y-OS)")
+print("=" * 50)
+
+entities = [
+    "C73",
+    "C61",
+    "C50",
+    "C43",
+    "C90",
+    "C82-C88",
+    "C54-C55",
+    "C64",
+    "C32",
+    "C49",
+    "C00-C14",
+    "C18-C21",
+    "C91-C95",
+    "C67",
+    "C16",
+    "C70-C72",
+    "C22",
+    "C33-C34",
+    "C15",
+    "C25",
+]
+
+expanded_5y = [
+    93.0,
+    84.2,
+    82.3,
+    79.5,
+    73.4,
+    67.0,
+    65.3,
+    64.2,
+    64.2,
+    61.4,
+    59.5,
+    55.3,
+    49.9,
+    48.1,
+    39.0,
+    38.6,
+    32.5,
+    29.7,
+    27.9,
+    25.7,
+]
+
+strict_5y = [
+    92.6,
+    83.5,
+    82.3,
+    79.2,
+    73.0,
+    66.2,
+    65.2,
+    63.7,
+    63.6,
+    60.3,
+    58.3,
+    54.3,
+    49.5,
+    47.0,
+    38.7,
+    37.1,
+    32.3,
+    29.0,
+    26.7,
+    25.2,
+]
+
+df_sens = pd.DataFrame({"Entity": entities, "Expanded": expanded_5y, "Strict": strict_5y})
+
+df_sens["Diff"] = df_sens["Expanded"] - df_sens["Strict"]
+mean_diff = df_sens["Diff"].mean()
+print(f"Mean absolute difference in 5y-OS: {mean_diff:.2f} percentage points")
+
+# reihenfolge gleich?
+rho, p_rho = spearmanr(df_sens["Expanded"], df_sens["Strict"])
+print(f"Spearman Rho Correlation: {rho:.4f} (p-value: {p_rho})")
+
+# Paartest für systematische Unterschiede
+stat_w, p_w = wilcoxon(df_sens["Expanded"], df_sens["Strict"])
+print(f"Wilcoxon signed-rank test p-value: {p_w:.6f}")
+
+if p_w < 0.05:
+    print("-> Result: There is a small but statistically systematic shift.")
+else:
+    print("-> Result: No statistically systematic shift detected.")
