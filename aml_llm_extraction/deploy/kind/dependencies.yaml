@@ -1,5 +1,6 @@
 # Test-only dependencies of llm-d-batch-gateway, plus Ollama as its inference backend.
 # Credentials here are throwaway values for a local KinD cluster; nothing is persisted.
+# All containers run as non-root, without capabilities or privilege escalation.
 #
 # Redis is not needed: the processor runs in the default "sync" dispatch mode, which
 # sends requests straight to Ollama. Redis is only used by the "async" mode (llm-d-async).
@@ -19,6 +20,8 @@ metadata:
     app: postgres
 spec:
   replicas: 1
+  # The first pull of the Ollama image (several GB) can take a while.
+  progressDeadlineSeconds: 1800
   selector:
     matchLabels:
       app: postgres
@@ -27,9 +30,21 @@ spec:
       labels:
         app: postgres
     spec:
+      # 70 is the image's "postgres" user.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: postgres
           image: docker.io/library/postgres:18.7-alpine
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: POSTGRES_DB
               value: batch
@@ -75,6 +90,8 @@ metadata:
     app: seaweedfs
 spec:
   replicas: 1
+  # The first pull of the Ollama image (several GB) can take a while.
+  progressDeadlineSeconds: 1800
   selector:
     matchLabels:
       app: seaweedfs
@@ -83,9 +100,21 @@ spec:
       labels:
         app: seaweedfs
     spec:
+      # 1000 is the image's "seaweed" user, which its entrypoint otherwise switches to.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: seaweedfs
           image: ghcr.io/chrislusf/seaweedfs:4.47
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           # mini still allocates the admin port (gRPC = port+10000) even with
           # -admin.ui=false; the default can collide with the ephemeral port range.
           args:
@@ -138,6 +167,8 @@ metadata:
     app: ollama
 spec:
   replicas: 1
+  # The first pull of the Ollama image (several GB) can take a while.
+  progressDeadlineSeconds: 1800
   selector:
     matchLabels:
       app: ollama
@@ -146,12 +177,27 @@ spec:
       labels:
         app: ollama
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: ollama
           image: docker.io/ollama/ollama:0.40.19
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: OLLAMA_HOST
               value: 0.0.0.0:11434
+            # The image has no non-root user; give ours a writable home for its key and
+            # the downloaded models.
+            - name: HOME
+              value: /home/ollama
             # Keep the model loaded between the batch's requests.
             - name: OLLAMA_KEEP_ALIVE
               value: 30m
@@ -169,7 +215,7 @@ spec:
               memory: 2Gi
           volumeMounts:
             - name: models
-              mountPath: /root/.ollama
+              mountPath: /home/ollama
       volumes:
         - name: models
           emptyDir: {}

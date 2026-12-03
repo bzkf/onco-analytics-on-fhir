@@ -29,9 +29,11 @@ kc() { kubectl --namespace "${NAMESPACE}" "$@"; }
 
 echo "==> installing PostgreSQL, SeaweedFS (S3) and Ollama"
 kc apply -f "${SCRIPT_DIR}/dependencies.yaml"
-# The first pull of the Ollama image (several GB) can take a while.
-kc wait --for=condition=Available --timeout=30m \
-  deployment/postgres deployment/seaweedfs deployment/ollama
+# rollout status (unlike `kubectl wait`) also waits for pods replaced by a changed manifest
+# to be gone, so that the `ollama pull` below reaches the current pod.
+for deployment in postgres seaweedfs ollama; do
+  kc rollout status "deployment/${deployment}" --timeout=30m
+done
 
 echo "==> pulling model '${MODEL}' into Ollama"
 kc exec deployment/ollama -- ollama pull "${MODEL}"
