@@ -30,15 +30,17 @@ kc() { kubectl --namespace "${NAMESPACE}" "$@"; }
 echo "==> installing PostgreSQL, SeaweedFS (S3) and Ollama"
 kc apply -f "${SCRIPT_DIR}/dependencies.yaml"
 # The first pull of the Ollama image (several GB) can take a while.
-kc wait --for=condition=Available --timeout=30m deployment/postgres deployment/seaweedfs deployment/ollama
+kc wait --for=condition=Available --timeout=30m \
+  deployment/postgres deployment/seaweedfs deployment/ollama
 
 echo "==> pulling model '${MODEL}' into Ollama"
 kc exec deployment/ollama -- ollama pull "${MODEL}"
 
 echo "==> creating the batch gateway secret"
 postgres_password="$(kc get secret postgres -o jsonpath='{.data.password}' | base64 -d)"
+postgresql_url="postgresql://batch:${postgres_password}@postgres:5432/batch?sslmode=disable"
 kc create secret generic batch-gateway-secrets \
-  --from-literal=postgresql-url="postgresql://batch:${postgres_password}@postgres:5432/batch?sslmode=disable" \
+  --from-literal=postgresql-url="${postgresql_url}" \
   --from-literal=s3-secret-access-key=s3secret \
   --dry-run=client -o yaml | kc apply -f -
 
@@ -53,7 +55,8 @@ cat <<INFO
 
 Done. Forward the batch gateway API server to localhost:
 
-  kubectl --context kind-${CLUSTER_NAME} -n ${NAMESPACE} port-forward svc/batch-gateway-apiserver 8000:8000
+  kubectl --context kind-${CLUSTER_NAME} -n ${NAMESPACE} \\
+    port-forward svc/batch-gateway-apiserver 8000:8000
 
 then, from aml_llm_extraction/, run:
 

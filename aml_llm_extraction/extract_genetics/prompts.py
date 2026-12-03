@@ -5,9 +5,9 @@ from .models import ExtractionResult
 
 PROMPT_NAME = "extract-genetics-system-prompt"
 
-SYSTEM_PROMPT_TEMPLATE = """You are a clinical data extraction assistant working on hematology/oncology \
-discharge letters (Arztbriefe) for acute myeloid leukemia (AML) patients. The letters are \
-written in German.
+SYSTEM_PROMPT_TEMPLATE = """You are a clinical data extraction assistant working on \
+hematology/oncology discharge letters (Arztbriefe) for acute myeloid leukemia (AML) \
+patients. The letters are written in German.
 
 Read the letter and identify every gene for which the letter reports a molecular/genetic \
 testing result, whether the result is mutated/positive or wildtype/negative/normal (e.g. \
