@@ -128,6 +128,9 @@ Options:
 - `--num-predict` — max tokens the model may generate for one response (default: `16000`)
 - `--mlflow-tracking-uri` — MLflow tracking URI (default: local `sqlite:///mlflow.db`)
 - `--mlflow-experiment` — MLflow experiment name (default: `extract-genetics`)
+- `--batch-gateway-url` and related `--batch-*` options — submit letters as batch jobs to
+  an OpenAI-compatible Batch API instead of calling Ollama directly (see
+  [Running against llm-d-batch-gateway](#running-against-llm-d-batch-gateway))
 
 A model with a smaller native context window than the `--num-ctx` default may fail or
 silently truncate its output — check the model's context limit and lower `--num-ctx` (and
@@ -135,11 +138,87 @@ silently truncate its output — check the model's context limit and lower `--nu
 
 The model occasionally returns an empty result (no genes, no karyotypes) for a letter
 where the same wording is correctly extracted elsewhere. When that happens,
-`extract_genes()` (in `llm.py`) retries up to 3 times at `temperature=0.1` (vs. `0.0` on
+`extract_genes()` (in `llm.py`) retries up to 5 times at `temperature=0.1` (vs. `0.0` on
 the first attempt) to get a different sample without straying far enough to start
 hallucinating, and stops as soon as a non-empty result comes back. Each trace is tagged
 with `extraction_retries` (how many retries it took) for visibility into how often this
 happens.
+
+## Running against llm-d-batch-gateway
+
+Instead of sending one chat completion request per letter to Ollama, `extract-genetics`
+can submit the letters as batch jobs to an OpenAI-compatible Batch API (`/v1/files` +
+`/v1/batches`) such as [llm-d-batch-gateway](https://github.com/llm-d/llm-d-batch-gateway).
+This is optional: it is only used when `--batch-gateway-url` is set.
+
+```sh
+uv run extract-genetics --input-dir data/letters --output-dir output \
+  --batch-gateway-url http://localhost:8000 --model qwen2.5:0.5b
+```
+
+- `--batch-gateway-url` — Batch API base URL, without `/v1`. Enables batch mode; `--host`
+  is then unused, and `--model` must be a model name the gateway's inference backend serves.
+- `--batch-gateway-api-key` — bearer token for the gateway (default:
+  `$BATCH_GATEWAY_API_KEY`). The gateway passes it through to the inference backend.
+- `--batch-gateway-tenant` / `--batch-gateway-tenant-header` — tenant name and the header
+  it is sent in (default header: `X-MaaS-Username`). Usually set by an auth proxy in front
+  of the gateway instead; leave unset when the gateway allows anonymous tenants.
+- `--batch-size` — letters per batch job (default: `500`; the gateway accepts up to 50,000
+  requests and 200 MiB per input file).
+- `--batch-poll-interval` — seconds between batch status checks (default: `10`).
+- `--batch-completion-window` — completion window of each batch job (default: `24h`).
+
+Each batch's request bodies are identical to the direct mode's requests. Letters are
+processed in chunks of `--batch-size`, and each chunk's per-letter JSON results and CSV
+rows are written as soon as its batch finishes, so an interrupted run resumes from the
+last finished chunk (Ctrl+C also cancels the running batch). The empty-result retry works
+as in direct mode: letters that came back empty are resubmitted together in another batch
+at `temperature=0.1`, up to 5 times. After downloading a batch's results, the input,
+output, and error files are deleted from the gateway, so letter text does not stay in its
+file store.
+
+MLflow's OpenAI autologging cannot see the chat completions the gateway runs on our
+behalf, so in batch mode the trace for each letter is created after its batch finishes,
+from the batch's request and response. Traces have the same shape as in direct mode
+(linked prompt, a `parse_extraction_result` span per attempt, `extraction_retries` tag),
+plus a `batch_ids` tag; their span timings mean nothing.
+
+### Local test setup in KinD
+
+[`deploy/kind/setup.sh`](deploy/kind/setup.sh) creates a [KinD](https://kind.sigs.k8s.io)
+cluster with llm-d-batch-gateway (Helm chart `oci://ghcr.io/llm-d/charts/batch-gateway`,
+values in [`deploy/kind/batch-gateway-values.yaml`](deploy/kind/batch-gateway-values.yaml))
+and its dependencies from [`deploy/kind/dependencies.yaml`](deploy/kind/dependencies.yaml):
+
+- PostgreSQL — job/file metadata, priority queue, events
+- [SeaweedFS](https://github.com/seaweedfs/seaweedfs) — S3-compatible store for the batch
+  input/output files
+- Ollama with a small model (`qwen2.5:0.5b` by default) as the inference backend
+
+Redis is not needed: the gateway's processor runs in the default `sync` dispatch mode and
+sends requests straight to Ollama; Redis is only used by its `async` mode with llm-d-async.
+The setup is for testing only: it uses throwaway credentials, no persistence, and lets the
+API server accept requests without an auth proxy (`allowAnonymousTenant: true`).
+
+Requires `kind`, `kubectl`, and `helm`. The first run takes a while, mostly to pull the
+Ollama image.
+
+```sh
+./deploy/kind/setup.sh   # MODEL=llama3.2:1b ./deploy/kind/setup.sh for another model
+kubectl --context kind-aml-llm-extraction -n batch-gateway \
+  port-forward svc/batch-gateway-apiserver 8000:8000
+```
+
+then, in another terminal:
+
+```sh
+uv run extract-genetics --input-dir data/letters --output-dir output \
+  --batch-gateway-url http://localhost:8000 --model qwen2.5:0.5b \
+  --num-ctx 16384 --num-predict 4096
+```
+
+A 0.5B model is only good enough to test the plumbing, not for meaningful extraction
+results. Delete the cluster with `kind delete cluster --name aml-llm-extraction`.
 
 ## Tracing with MLflow
 

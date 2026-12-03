@@ -1,0 +1,233 @@
+# Test-only dependencies of llm-d-batch-gateway, plus Ollama as its inference backend.
+# Credentials here are throwaway values for a local KinD cluster; nothing is persisted.
+# All containers run as non-root, without capabilities or privilege escalation.
+#
+# Redis is not needed: the processor runs in the default "sync" dispatch mode, which
+# sends requests straight to Ollama. Redis is only used by the "async" mode (llm-d-async).
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres
+stringData:
+  password: batch-gateway
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  replicas: 1
+  # The first pull of the Ollama image (several GB) can take a while.
+  progressDeadlineSeconds: 1800
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      # 70 is the image's "postgres" user.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:18.7-alpine
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: POSTGRES_DB
+              value: batch
+            - name: POSTGRES_USER
+              value: batch
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres
+                  key: password
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "batch", "-d", "batch"]
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+# SeaweedFS as the S3-compatible file store, as in the upstream deployment guide.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seaweedfs
+  labels:
+    app: seaweedfs
+spec:
+  replicas: 1
+  # The first pull of the Ollama image (several GB) can take a while.
+  progressDeadlineSeconds: 1800
+  selector:
+    matchLabels:
+      app: seaweedfs
+  template:
+    metadata:
+      labels:
+        app: seaweedfs
+    spec:
+      # 1000 is the image's "seaweed" user, which its entrypoint otherwise switches to.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: seaweedfs
+          image: ghcr.io/chrislusf/seaweedfs:4.47
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          # mini still allocates the admin port (gRPC = port+10000) even with
+          # -admin.ui=false; the default can collide with the ephemeral port range.
+          args:
+            - mini
+            - -dir=/data
+            - -s3.port=8333
+            - -webdav=false
+            - -admin.ui=false
+            - -admin.port=12646
+            - -s3.port.iceberg=0
+            - -s3.port.lance=0
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              value: s3admin
+            - name: AWS_SECRET_ACCESS_KEY
+              value: s3secret
+          ports:
+            - name: s3
+              containerPort: 8333
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: s3
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: seaweedfs
+spec:
+  selector:
+    app: seaweedfs
+  ports:
+    - name: s3
+      port: 8333
+      targetPort: s3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama
+  labels:
+    app: ollama
+spec:
+  replicas: 1
+  # The first pull of the Ollama image (several GB) can take a while.
+  progressDeadlineSeconds: 1800
+  selector:
+    matchLabels:
+      app: ollama
+  template:
+    metadata:
+      labels:
+        app: ollama
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ollama
+          image: docker.io/ollama/ollama:0.40.19
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: OLLAMA_HOST
+              value: 0.0.0.0:11434
+            # The image has no non-root user; give ours a writable home for its key and
+            # the downloaded models.
+            - name: HOME
+              value: /home/ollama
+            # Keep the model loaded between the batch's requests.
+            - name: OLLAMA_KEEP_ALIVE
+              value: 30m
+          ports:
+            - name: http
+              containerPort: 11434
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+          volumeMounts:
+            - name: models
+              mountPath: /home/ollama
+      volumes:
+        - name: models
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama
+spec:
+  selector:
+    app: ollama
+  ports:
+    - name: http
+      port: 11434
+      targetPort: http

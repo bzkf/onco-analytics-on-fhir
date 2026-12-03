@@ -942,8 +942,9 @@ class AMLStudy:
                 ("dosage", "MedicationRequest.dosageInstruction"),
                 (
                     "medication_codeableconcept_code",
-                    "MedicationRequest.medicationCodeableConcept.coding."
-                    + f".where(system = '{FHIR_CODE_SYSTEM_ATC_US}' or system = '{FHIR_CODE_SYSTEM_ATC}')"
+                    "MedicationRequest.medicationCodeableConcept.coding"
+                    + f".where(system = '{FHIR_CODE_SYSTEM_ATC_US}' "
+                    + f"or system = '{FHIR_CODE_SYSTEM_ATC}')"
                     + ".code",
                 ),
             ],
@@ -963,8 +964,9 @@ class AMLStudy:
                 ("dosage", "MedicationStatement.dosage"),
                 (
                     "medication_codeableconcept_code",
-                    "MedicationStatement.medicationCodeableConcept.coding."
-                    + f".where(system = '{FHIR_CODE_SYSTEM_ATC_US}' or system = '{FHIR_CODE_SYSTEM_ATC}')"
+                    "MedicationStatement.medicationCodeableConcept.coding"
+                    + f".where(system = '{FHIR_CODE_SYSTEM_ATC_US}' "
+                    + f"or system = '{FHIR_CODE_SYSTEM_ATC}')"
                     + ".code",
                 ),
             ],
@@ -984,8 +986,9 @@ class AMLStudy:
                 ("dosage", "MedicationAdministration.dosage"),
                 (
                     "medication_codeableconcept_code",
-                    "MedicationAdministration.medicationCodeableConcept.coding."
-                    + f".where(system = '{FHIR_CODE_SYSTEM_ATC_US}' or system = '{FHIR_CODE_SYSTEM_ATC}')"
+                    "MedicationAdministration.medicationCodeableConcept.coding"
+                    + f".where(system = '{FHIR_CODE_SYSTEM_ATC_US}' "
+                    + f"or system = '{FHIR_CODE_SYSTEM_ATC}')"
                     + ".code",
                 ),
             ],
