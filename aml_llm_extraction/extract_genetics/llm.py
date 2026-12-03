@@ -10,8 +10,9 @@ from .prompts import PROMPT_NAME
 # same wording is correctly extracted elsewhere - retry a few times at a small nonzero
 # temperature to nudge it off whatever produced the empty response, capped at 0.1 so it
 # never strays far enough from temperature=0 to start hallucinating.
-MAX_RETRIES = 3
-RETRY_TEMPERATURES = [0.0, 0.1, 0.1, 0.1]
+MAX_RETRIES = 5
+RETRY_TEMPERATURES = [0.0] + [0.1] * MAX_RETRIES
+
 
 # Defaults for the Ollama context window / max output tokens, overridable via
 # extract-genetics --num-ctx/--num-predict for models with different context limits.
@@ -38,7 +39,7 @@ def _build_user_message(letter: LetterDocument) -> str:
     return "\n\n".join(parts)
 
 
-def _trace_request_preview(letter: LetterDocument) -> str:
+def trace_request_preview(letter: LetterDocument) -> str:
     parts = [
         letter.patient_id,
         letter.account_id,
@@ -48,8 +49,56 @@ def _trace_request_preview(letter: LetterDocument) -> str:
     return " / ".join(part for part in parts if part)
 
 
-def _is_empty_result(result: ExtractionResult) -> bool:
+def is_empty_result(result: ExtractionResult) -> bool:
     return not result.genes and not result.karyotypes and not result.eln_risk
+
+
+def build_chat_request(
+    letter: LetterDocument,
+    *,
+    model: str,
+    prompt_template: str,
+    temperature: float,
+    num_ctx: int,
+    num_predict: int,
+) -> dict:
+    """The body of one /v1/chat/completions request for a letter.
+
+    Shared by the direct (one request per letter) and the batch gateway (one JSONL line
+    per letter) code paths, so both send exactly the same request to the model.
+    """
+    return {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": prompt_template},
+            {"role": "user", "content": _build_user_message(letter)},
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "extraction_result",
+                "schema": ExtractionResult.model_json_schema(),
+                "strict": True,
+            },
+        },
+        "temperature": temperature,
+        # Ollama-specific; other OpenAI-compatible servers ignore unknown fields.
+        "options": {"num_ctx": num_ctx, "num_predict": num_predict},
+    }
+
+
+def parse_extraction_result(content: str | None) -> ExtractionResult:
+    if content is None:
+        raise ValueError("the model returned an empty response")
+
+    # The autologged chat span holds the completion as the raw JSON string the model
+    # emitted, which the MLflow UI renders as plain text (there is no attribute to tell it
+    # the content is JSON). Parsing in its own span gives the UI a structured span output
+    # it renders as a JSON tree, one per attempt including retries.
+    with mlflow.start_span(name="parse_extraction_result", span_type=SpanType.PARSER) as span:
+        result = ExtractionResult.model_validate_json(content)
+        span.set_outputs(result)
+    return result
 
 
 def _call_llm(
@@ -65,35 +114,17 @@ def _call_llm(
     # Ollama exposes an OpenAI-compatible API; going through the openai client (rather
     # than the native ollama client) lets mlflow.openai.autolog() trace these calls.
     client = OpenAI(base_url=f"{host}/v1", api_key="ollama")
-    response = client.chat.completions.create(
+    body = build_chat_request(
+        letter,
         model=model,
-        messages=[
-            {"role": "system", "content": prompt_template},
-            {"role": "user", "content": _build_user_message(letter)},
-        ],
-        response_format={
-            "type": "json_schema",
-            "json_schema": {
-                "name": "extraction_result",
-                "schema": ExtractionResult.model_json_schema(),
-                "strict": True,
-            },
-        },
+        prompt_template=prompt_template,
         temperature=temperature,
-        extra_body={"options": {"num_ctx": num_ctx, "num_predict": num_predict}},
+        num_ctx=num_ctx,
+        num_predict=num_predict,
     )
-    content = response.choices[0].message.content
-    if content is None:
-        raise ValueError("Ollama returned an empty response")
-
-    # The autologged chat span holds the completion as the raw JSON string the model
-    # emitted, which the MLflow UI renders as plain text (there is no attribute to tell it
-    # the content is JSON). Parsing in its own span gives the UI a structured span output
-    # it renders as a JSON tree, one per attempt including retries.
-    with mlflow.start_span(name="parse_extraction_result", span_type=SpanType.PARSER) as span:
-        result = ExtractionResult.model_validate_json(content)
-        span.set_outputs(result)
-    return result
+    options = body.pop("options")
+    response = client.chat.completions.create(**body, extra_body={"options": options})
+    return parse_extraction_result(response.choices[0].message.content)
 
 
 @mlflow.trace
@@ -107,7 +138,7 @@ def extract_genes(
 ) -> ExtractionResult:
     # Replace the default request preview (a JSON dump of the raw letter, including the
     # full therapy text) with a short, human-readable identifier for the MLflow UI.
-    mlflow.update_current_trace(request_preview=_trace_request_preview(letter))
+    mlflow.update_current_trace(request_preview=trace_request_preview(letter))
 
     # Loading the prompt inside the traced call (rather than passing an already-resolved
     # PromptVersion in) is what makes MLflow auto-link it to this trace (mlflow.linkedPrompts).
@@ -123,7 +154,7 @@ def extract_genes(
         num_ctx=num_ctx,
         num_predict=num_predict,
     )
-    while _is_empty_result(result) and attempt < MAX_RETRIES:
+    while is_empty_result(result) and attempt < MAX_RETRIES:
         attempt += 1
         temperature = RETRY_TEMPERATURES[attempt]
         logger.warning(

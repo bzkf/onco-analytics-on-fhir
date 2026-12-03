@@ -1,0 +1,55 @@
+# Values for the llm-d-batch-gateway Helm chart in the local KinD test cluster.
+# See https://github.com/llm-d/llm-d-batch-gateway/blob/main/charts/batch-gateway/values.yaml
+
+global:
+  # Holds postgresql-url and s3-secret-access-key; created by setup.sh.
+  secretName: batch-gateway-secrets
+  dbClient:
+    type: postgresql
+    postgresql:
+      pool:
+        maxConnections: 4
+  fileClient:
+    type: s3
+    s3:
+      endpoint: http://seaweedfs:8333
+      region: us-east-1
+      bucket: llm-d-batch-gateway
+      accessKeyId: s3admin
+      usePathStyle: true
+      autoCreateBucket: true
+
+apiserver:
+  config:
+    # No auth proxy in front of the API server in this test setup: requests without a
+    # tenant header belong to the "default" tenant and no proxy token is required.
+    # Never use this in production.
+    allowAnonymousTenant: true
+
+processor:
+  workDirVolume:
+    sizeLimit: 2Gi
+  config:
+    pollInterval: 2s
+    numWorkers: 1
+    concurrency:
+      global: 4
+      # A single CPU-only Ollama instance processes requests one at a time.
+      perEndpoint: 1
+      aimd:
+        min: 1
+    # Sync dispatch: the processor sends every request of a batch straight to Ollama's
+    # OpenAI-compatible API, so Redis (only used by async dispatch) is not needed.
+    dispatchMode: sync
+    globalInferenceGateway:
+      url: http://ollama:11434
+      # CPU inference of a whole letter can take minutes.
+      requestTimeout: 15m
+      maxRetries: 2
+      initialBackoff: 1s
+      maxBackoff: 30s
+
+gc:
+  config:
+    collector:
+      interval: 10m

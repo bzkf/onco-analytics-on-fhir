@@ -4,6 +4,7 @@ from pathlib import Path
 import yaml
 from loguru import logger
 
+from .batch_gateway import BatchGatewayConfig, extract_genes_batch
 from .llm import DEFAULT_NUM_CTX, DEFAULT_NUM_PREDICT, extract_genes
 from .models import LetterDocument, LetterExtraction
 
@@ -129,7 +130,14 @@ def process_folder(
     overwrite: bool = False,
     num_ctx: int = DEFAULT_NUM_CTX,
     num_predict: int = DEFAULT_NUM_PREDICT,
+    batch_gateway: BatchGatewayConfig | None = None,
 ) -> list[LetterExtraction]:
+    """Extract findings from every letter in input_dir.
+
+    By default each letter is sent to the Ollama server at host as its own request. With
+    batch_gateway set, letters are instead submitted in batch jobs of
+    batch_gateway.batch_size letters to an OpenAI-compatible Batch API (and host is unused).
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     letters = iter_letters(input_dir)
     if not letters:
@@ -152,6 +160,24 @@ def process_folder(
         eln_risk_writer = csv.writer(eln_risk_file)
         eln_risk_writer.writerow(ELN_RISK_CSV_HEADER)
 
+        def emit(extraction: LetterExtraction) -> None:
+            genes_writer.writerows(genes_csv_rows(extraction))
+            genes_file.flush()
+            karyotypes_writer.writerows(karyotype_csv_rows(extraction))
+            karyotypes_file.flush()
+            eln_risk_writer.writerows(eln_risk_csv_rows(extraction))
+            eln_risk_file.flush()
+            processed.append(extraction)
+
+        def save(letter_path: Path, letter: LetterDocument, result) -> None:
+            extraction = LetterExtraction.from_letter(letter, letter_path.name, result)
+            json_path = output_dir / f"{letter_path.stem}.json"
+            json_path.write_text(extraction.model_dump_json(indent=2), encoding="utf-8")
+            emit(extraction)
+
+        # Letters still to be sent to the batch gateway, keyed by file name (custom_id).
+        batch_pending: dict[str, tuple[Path, LetterDocument]] = {}
+
         for i, letter_path in enumerate(letters, start=1):
             json_path = output_dir / f"{letter_path.stem}.json"
             if json_path.exists() and not overwrite:
@@ -161,39 +187,59 @@ def process_folder(
                     len(letters),
                     letter_path.name,
                 )
-                extraction = LetterExtraction.model_validate_json(
-                    json_path.read_text(encoding="utf-8")
+                emit(LetterExtraction.model_validate_json(json_path.read_text(encoding="utf-8")))
+                continue
+
+            try:
+                letter = load_letter(letter_path)
+            except Exception as exc:
+                logger.error(
+                    "[{}/{}] failed to load {}: {}", i, len(letters), letter_path.name, exc
                 )
-            else:
-                logger.info("[{}/{}] processing {}", i, len(letters), letter_path.name)
-                try:
-                    letter = load_letter(letter_path)
-                except Exception as exc:
-                    logger.error("  failed to load: {}", exc)
-                    continue
+                continue
 
-                try:
-                    result = extract_genes(
-                        letter,
-                        model=model,
-                        host=host,
-                        num_ctx=num_ctx,
-                        num_predict=num_predict,
-                    )
-                except Exception as exc:
-                    logger.error("  failed: {}", exc)
-                    continue
+            if batch_gateway is not None:
+                batch_pending[letter_path.name] = (letter_path, letter)
+                continue
 
-                extraction = LetterExtraction.from_letter(letter, letter_path.name, result)
-                json_path.write_text(extraction.model_dump_json(indent=2), encoding="utf-8")
+            logger.info("[{}/{}] processing {}", i, len(letters), letter_path.name)
+            try:
+                result = extract_genes(
+                    letter,
+                    model=model,
+                    host=host,
+                    num_ctx=num_ctx,
+                    num_predict=num_predict,
+                )
+            except Exception as exc:
+                logger.error("  failed: {}", exc)
+                continue
+            save(letter_path, letter, result)
 
-            genes_writer.writerows(genes_csv_rows(extraction))
-            genes_file.flush()
-            karyotypes_writer.writerows(karyotype_csv_rows(extraction))
-            karyotypes_file.flush()
-            eln_risk_writer.writerows(eln_risk_csv_rows(extraction))
-            eln_risk_file.flush()
-            processed.append(extraction)
+        if batch_gateway is not None and batch_pending:
+            names = list(batch_pending)
+            size = batch_gateway.batch_size
+            chunks = [names[start : start + size] for start in range(0, len(names), size)]
+            for n, chunk in enumerate(chunks, start=1):
+                logger.info(
+                    "[batch {}/{}] processing {} letters via the batch gateway",
+                    n,
+                    len(chunks),
+                    len(chunk),
+                )
+                results = extract_genes_batch(
+                    {name: batch_pending[name][1] for name in chunk},
+                    config=batch_gateway,
+                    model=model,
+                    num_ctx=num_ctx,
+                    num_predict=num_predict,
+                )
+                for name in chunk:
+                    result = results[name]
+                    if isinstance(result, Exception):
+                        logger.error("  {} failed: {}", name, result)
+                        continue
+                    save(*batch_pending[name], result)
 
     return processed
 
