@@ -67,6 +67,7 @@ class AMLSettings:
     # "http://fhir.example.com/code". Code and system of this coding are
     # extracted for Observations that don't have a LOINC code.
     lab_fallback_code_system: str | None = None
+    crypto_hash_key: str = ts.secret(default="")
 
 
 @ts.settings

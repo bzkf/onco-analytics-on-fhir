@@ -1913,8 +1913,19 @@ class AMLStudy:
         )
 
     def de_identify(self):
-        CRYPTO_HASH_KEY = secrets.token_bytes(256)
-        DAY_SHIFT = secrets.randbelow(61) - 30
+        configured_key = self.settings.aml.crypto_hash_key
+        if configured_key:
+            if len(configured_key) < 32:
+                raise ValueError("aml.crypto_hash_key must be at least 32 characters long")
+            logger.info("De-identifying using the configured crypto hash key")
+            CRYPTO_HASH_KEY = configured_key.encode("utf-8")
+            # derive the day shift from the key so it is stable across runs as well
+            day_shift_digest = hmac.new(CRYPTO_HASH_KEY, b"day-shift", hashlib.sha256).digest()
+            DAY_SHIFT = int.from_bytes(day_shift_digest[:8], "big") % 61 - 30
+        else:
+            logger.info("No crypto hash key configured, generating a random one for this run")
+            CRYPTO_HASH_KEY = secrets.token_bytes(256)
+            DAY_SHIFT = secrets.randbelow(61) - 30
 
         def crypto_hash(s: str):
             if pd.isna(s):
