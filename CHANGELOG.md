@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.46.0](https://github.com/bzkf/onco-analytics-on-fhir/compare/v2.45.0...v2.46.0) (2026-12-07)
+
+
+### Features
+
+* added config for the crypto hash key for repeatable exports ([#640](https://github.com/bzkf/onco-analytics-on-fhir/issues/640)) ([09eadc4](https://github.com/bzkf/onco-analytics-on-fhir/commit/09eadc47aa316e06685548c214e7aa5f890428ee))
+
 ## [2.45.0](https://github.com/bzkf/onco-analytics-on-fhir/compare/v2.44.2...v2.45.0) (2026-11-27)
 
 
