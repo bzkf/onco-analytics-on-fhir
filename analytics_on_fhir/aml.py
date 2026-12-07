@@ -24,7 +24,7 @@ from pathling.datasource import DataSource
 from pyspark.sql import functions as F
 from settings import Settings
 from urllib3 import Retry
-from utils import save_final_df
+from utils import save_final_df, write_export_metadata
 from views import (
     vitalstatus_view,
 )
@@ -35,6 +35,15 @@ pd.options.future.infer_string = True
 FHIR_CODE_SYSTEM_ICD10 = "http://fhir.de/CodeSystem/bfarm/icd-10-gm"
 FHIR_CODE_SYSTEM_VERFICATIONSTATUS = "http://hl7.org/fhir/ValueSet/condition-ver-status"
 FHIR_CODE_SYSTEM_SNOMED = "http://snomed.info/sct"
+
+# codes can look numeric (e.g. SNOMED CT or site-specific lab codes), so read them as strings to
+# avoid them turning into floats ("6154" -> "6154.0") when the labs CSV is read back in
+_LAB_CODE_COLUMN_DTYPES = {
+    "loinc_code": "string",
+    "lab_custom_code": "string",
+    "lab_codeableconcept_code": "string",
+}
+
 FHIR_CODE_SYSTEM_TOD_TUMORBEDINGT = (
     "https://www.medizininformatik-initiative.de/fhir/ext/modul-onko/CodeSystem/mii-cs-onko-tod"
 )
@@ -44,6 +53,7 @@ FHIR_CODE_SYSTEM_OPS = "http://fhir.de/CodeSystem/bfarm/ops"
 FHIR_CODE_SYSTEM_ATC = "http://fhir.de/CodeSystem/bfarm/atc"
 FHIR_CODE_SYSTEM_ATC_US = "http://www.whocc.no/atc"
 FHIR_CODE_SYSTEM_PZN = "http://fhir.de/CodeSystem/ifa/pzn"
+FHIR_CODE_SYSTEM_MEDICATION_EDQM = "http://standardterms.edqm.eu"
 FHIR_CODE_SYSTEM_BODYSITE = "https://www.medizininformatik-initiative.de/fhir/ext/modul-onko/CodeSystem/mii-cs-onko-strahlentherapie-zielgebiet"
 FHIR_CODE_SYSTEM_GENETISCHE_VARIANTE_AUSPRAEGUNG = "https://www.medizininformatik-initiative.de/fhir/ext/modul-onko/CodeSystem/mii-cs-onko-genetische-variante-auspraegung"
 
@@ -73,10 +83,18 @@ DATA_DICTIONARY = {
         "observation_patient_reference": "FHIR reference to the patient (Patient/{id})",
         "loinc_code": "LOINC code of the laboratory observation",
         "loinc_display": "Human-readable LOINC description",
+        "lab_custom_code": "Code of the laboratory observation from the configured fallback code "
+        + "system. Only set if the observation has no LOINC code",
+        "lab_custom_system": "The configured fallback code system the lab_custom_code is from. "
+        + "Only set if the observation has no LOINC code",
+        "lab_code_text": "Free-text description of the laboratory observation "
+        + "(Observation.code.text)",
         "lab_dateTime": "Date/time when the laboratory measurement was taken",
         "lab_quantity_value": "Numeric value of the laboratory measurement",
         "lab_quantity_unit": "Unit of the laboratory measurement",
-        "lab_codeableconcept_code": "Code of the lab value result (if applicable)",
+        "lab_codeableconcept_code": "Code of the lab value result (if applicable). The SNOMED CT "
+        + "coding is preferred, otherwise the first coding is used",
+        "lab_codeableconcept_system": "Code system of the lab_codeableconcept_code",
     },
     "aml_all_meds": {
         "medication_id": "Unique identifier of the Medication resource",
@@ -607,6 +625,47 @@ class AMLStudy:
         )
         all_labs = []
 
+        loinc_coding = f"coding.where(system='{FHIR_SYSTEM_LOINC}')"
+
+        # prefer the SNOMED CT coding of the value, fall back to the first coding of any system
+        value_snomed_coding = f"coding.where(system='{FHIR_CODE_SYSTEM_SNOMED}')"
+        value_coding = (
+            f"(Observation.valueCodeableConcept.{value_snomed_coding}.first()"
+            + f" | Observation.valueCodeableConcept.where({value_snomed_coding}.empty())"
+            + ".coding.first())"
+        )
+
+        fhir_paths = [
+            ("observation_id", "Observation.id"),
+            ("observation_patient_reference", "subject.reference"),
+            ("loinc_code", f"code.{loinc_coding}.code"),
+            ("loinc_display", f"code.{loinc_coding}.display"),
+            ("lab_code_text", "code.text"),
+            (
+                "lab_dateTime",
+                "effectiveDateTime[0] | effectivePeriod.start | effectiveInstant | issued",
+            ),
+            ("lab_quantity_value", "valueQuantity.value"),
+            ("lab_quantity_unit", "valueQuantity.code"),
+            ("lab_codeableconcept_code", f"{value_coding}.code"),
+            ("lab_codeableconcept_system", f"{value_coding}.system"),
+        ]
+
+        lab_fallback_code_system = self.settings.aml.lab_fallback_code_system
+        if lab_fallback_code_system:
+            logger.info(
+                f"Using {lab_fallback_code_system} as the lab code system if no LOINC is available"
+            )
+            # only matches if the Observation.code doesn't contain a LOINC code
+            custom_coding = (
+                f"code.where({loinc_coding}.code.empty())"
+                + f".coding.where(system='{lab_fallback_code_system}').first()"
+            )
+            fhir_paths += [
+                ("lab_custom_code", f"{custom_coding}.code"),
+                ("lab_custom_system", f"{custom_coding}.system"),
+            ]
+
         for chunk in chunked(patient_list, self.settings.fhir.chunk_size):
             chunk_df = pd.DataFrame({"subject_list": [",".join(chunk)]})
 
@@ -622,26 +681,7 @@ class AMLStudy:
                     "subject": "subject_list",
                 },
                 with_ref=False,
-                fhir_paths=[
-                    ("observation_id", "Observation.id"),
-                    ("observation_patient_reference", "subject.reference"),
-                    ("loinc_code", "code.coding.where(system='http://loinc.org').code"),
-                    (
-                        "loinc_display",
-                        "code.coding.where(system='http://loinc.org').display",
-                    ),
-                    (
-                        "lab_dateTime",
-                        "effectiveDateTime[0] | effectivePeriod.start | effectiveInstant | issued",
-                    ),
-                    ("lab_quantity_value", "valueQuantity.value"),
-                    ("lab_quantity_unit", "valueQuantity.code"),
-                    (
-                        "lab_codeableconcept_code",
-                        f"Observation.valueCodeableConcept.coding.where(system='{FHIR_CODE_SYSTEM_SNOMED}')"
-                        + ".first().code",
-                    ),
-                ],
+                fhir_paths=fhir_paths,
             )
 
             if len(lab_df_chunk) > 0:
@@ -650,11 +690,19 @@ class AMLStudy:
         if all_labs:
             lab_df = pd.concat(all_labs, ignore_index=True)
 
-            if "lab_codeableconcept_code" not in lab_df.columns:
-                lab_df["lab_codeableconcept_code"] = pd.NA
-
-            if "loinc_display" not in lab_df.columns:
-                lab_df["loinc_display"] = pd.NA
+            # columns are missing entirely if none of the Observations had a value for them
+            for column in [
+                "loinc_code",
+                "loinc_display",
+                "lab_custom_code",
+                "lab_custom_system",
+                "lab_code_text",
+                "lab_quantity_unit",
+                "lab_codeableconcept_code",
+                "lab_codeableconcept_system",
+            ]:
+                if column not in lab_df.columns:
+                    lab_df[column] = pd.NA
 
             patient_mrn_lookup = (
                 patient_df[["condition_patient_reference", "patient_mrn"]]
@@ -703,6 +751,14 @@ class AMLStudy:
             "code.coding" + f".where(system = '{FHIR_CODE_SYSTEM_OPS}')" + ".version",
         ),
         (
+            "medication_form_code",
+            "form.coding" + f".where(system = '{FHIR_CODE_SYSTEM_MEDICATION_EDQM}')" + ".code",
+        ),
+        (
+            "medication_form_display",
+            "form.coding" + f".where(system = '{FHIR_CODE_SYSTEM_MEDICATION_EDQM}')" + ".display",
+        ),
+        (
             "medication_ingredient_text",
             "Medication.ingredient.itemCodeableConcept.text | "
             + "Medication.ingredient.itemReference.display",
@@ -722,6 +778,30 @@ class AMLStudy:
             ("patient_reference", f"{resource_type}.subject.reference"),
             ("status", f"{resource_type}.status"),
             ("medication_reference", f"{resource_type}.medicationReference.reference"),
+            (
+                "medication_route_snomed_code",
+                f"{resource_type}.dosage.route.coding"
+                + f".where(system = '{FHIR_CODE_SYSTEM_SNOMED}')"
+                + ".code",
+            ),
+            (
+                "medication_route_snomed_display",
+                f"{resource_type}.dosage.route.coding"
+                + f".where(system = '{FHIR_CODE_SYSTEM_SNOMED}')"
+                + ".display",
+            ),
+            (
+                "medication_route_edqm_code",
+                f"{resource_type}.dosage.route.coding"
+                + f".where(system = '{FHIR_CODE_SYSTEM_MEDICATION_EDQM}')"
+                + ".code",
+            ),
+            (
+                "medication_route_edqm_display",
+                f"{resource_type}.dosage.route.coding"
+                + f".where(system = '{FHIR_CODE_SYSTEM_MEDICATION_EDQM}')"
+                + ".display",
+            ),
         ]
 
         fhir_paths = common_fhir_paths + extra_fhir_paths + self._MEDICATION_FHIR_PATHS
@@ -1118,7 +1198,7 @@ class AMLStudy:
             lab_df = pd.read_csv(
                 os.path.join(self.output_dir, "aml_all_labs.csv"),
                 sep=",",
-                dtype={"lab_quantity_value": "float"},
+                dtype={"lab_quantity_value": "float", **_LAB_CODE_COLUMN_DTYPES},
                 parse_dates=["lab_dateTime"],
             )
             matched_lab_df = lab_df[lab_df["observation_patient_reference"].isin(filtered_refs)]
@@ -1141,9 +1221,15 @@ class AMLStudy:
                 [
                     "loinc_code",
                     "loinc_display",
+                    "lab_custom_system",
+                    "lab_custom_code",
                     "lab_quantity_unit",
+                    "lab_codeableconcept_system",
                     "lab_codeableconcept_code",
-                ]
+                ],
+                # most rows only have a subset of these columns set, e.g. either a LOINC or
+                # a custom code, either a quantity or a coded value
+                dropna=False,
             )
             .size()
             .reset_index(name="num_labs")
@@ -1827,8 +1913,19 @@ class AMLStudy:
         )
 
     def de_identify(self):
-        CRYPTO_HASH_KEY = secrets.token_bytes(256)
-        DAY_SHIFT = secrets.randbelow(61) - 30
+        configured_key = self.settings.aml.crypto_hash_key
+        if configured_key:
+            if len(configured_key) < 32:
+                raise ValueError("aml.crypto_hash_key must be at least 32 characters long")
+            logger.info("De-identifying using the configured crypto hash key")
+            CRYPTO_HASH_KEY = configured_key.encode("utf-8")
+            # derive the day shift from the key so it is stable across runs as well
+            day_shift_digest = hmac.new(CRYPTO_HASH_KEY, b"day-shift", hashlib.sha256).digest()
+            DAY_SHIFT = int.from_bytes(day_shift_digest[:8], "big") % 61 - 30
+        else:
+            logger.info("No crypto hash key configured, generating a random one for this run")
+            CRYPTO_HASH_KEY = secrets.token_bytes(256)
+            DAY_SHIFT = secrets.randbelow(61) - 30
 
         def crypto_hash(s: str):
             if pd.isna(s):
@@ -1839,6 +1936,8 @@ class AMLStudy:
             if pd.isna(value):
                 return pd.NA
             return crypto_hash(str(value))
+
+        export_time = datetime.datetime.now(datetime.UTC)
 
         de_identified_base_dir = Path(self.output_dir) / "de-identified"
         de_identified_dir = de_identified_base_dir / self.settings.location.lower()
@@ -2566,7 +2665,7 @@ class AMLStudy:
         lab_data = pd.read_csv(
             os.path.join(self.output_dir, "aml_all_labs.csv"),
             sep=",",
-            dtype={"patient_mrn": "string"},
+            dtype={"patient_mrn": "string", **_LAB_CODE_COLUMN_DTYPES},
         )
         lab_data["lab_dateTime"] = pd.to_datetime(
             lab_data["lab_dateTime"], errors="coerce", format="ISO8601"
@@ -2583,7 +2682,9 @@ class AMLStudy:
 
         lab_data.to_csv(de_identified_dir / "aml_all_labs.csv", index=False)
 
-        date_prefix = datetime.datetime.now().strftime("%Y-%m-%d")
+        write_export_metadata(de_identified_dir, self.settings, export_time)
+
+        date_prefix = export_time.astimezone().strftime("%Y-%m-%d")
         zip_path = (
             Path(self.output_dir)
             / f"{date_prefix}-{self.settings.location.lower()}-aml-de-identified.zip"
