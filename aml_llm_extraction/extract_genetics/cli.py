@@ -5,7 +5,7 @@ import mlflow
 from loguru import logger
 
 from .extractor import process_folder
-from .llm import DEFAULT_NUM_CTX, DEFAULT_NUM_PREDICT
+from .llm import DEFAULT_NUM_CTX, DEFAULT_NUM_PREDICT, REASONING_EFFORTS
 from .prompts import ensure_system_prompt_registered, read_system_prompt_file
 
 
@@ -55,6 +55,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_NUM_PREDICT,
         help="Max tokens the model may generate for one response (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        choices=REASONING_EFFORTS,
+        default=None,
+        help=(
+            "Reasoning effort for reasoning models; 'none' turns thinking off "
+            "(default: not sent, the model's default applies)"
+        ),
     )
     parser.add_argument(
         "--system-prompt-file",
@@ -110,6 +119,7 @@ def main() -> None:
         overwrite=args.overwrite,
         num_ctx=args.num_ctx,
         num_predict=args.num_predict,
+        reasoning_effort=args.reasoning_effort,
         # Pinned to the exact version rather than @latest, so a concurrent run registering
         # a different prompt can't change which prompt this run uses mid-way.
         prompt_uri=f"prompts:/{prompt.name}/{prompt.version}",

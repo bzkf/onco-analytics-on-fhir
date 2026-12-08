@@ -1,7 +1,9 @@
+from typing import Literal
+
 import mlflow
 from loguru import logger
 from mlflow.entities import SpanType
-from openai import OpenAI
+from openai import OpenAI, omit
 
 from .models import ExtractionResult, LetterDocument
 from .prompts import PROMPT_NAME
@@ -19,6 +21,11 @@ DEFAULT_NUM_CTX = 32000
 DEFAULT_NUM_PREDICT = 16000
 
 DEFAULT_PROMPT_URI = f"prompts:/{PROMPT_NAME}@latest"
+
+# The reasoning_effort values Ollama's OpenAI-compatible API accepts. "none" maps to
+# think=false, turning off the thinking phase of reasoning models.
+REASONING_EFFORTS = ("none", "low", "medium", "high")
+ReasoningEffort = Literal["none", "low", "medium", "high"]
 
 
 def _build_user_message(letter: LetterDocument) -> str:
@@ -65,6 +72,7 @@ def _call_llm(
     temperature: float,
     num_ctx: int,
     num_predict: int,
+    reasoning_effort: ReasoningEffort | None,
 ) -> ExtractionResult:
     # Ollama exposes an OpenAI-compatible API; going through the openai client (rather
     # than the native ollama client) lets mlflow.openai.autolog() trace these calls.
@@ -84,6 +92,8 @@ def _call_llm(
             },
         },
         temperature=temperature,
+        # Left out when unset, so the model's default applies.
+        reasoning_effort=reasoning_effort if reasoning_effort is not None else omit,
         extra_body={"options": {"num_ctx": num_ctx, "num_predict": num_predict}},
     )
     content = response.choices[0].message.content
@@ -108,6 +118,7 @@ def extract_genes(
     host: str,
     num_ctx: int = DEFAULT_NUM_CTX,
     num_predict: int = DEFAULT_NUM_PREDICT,
+    reasoning_effort: ReasoningEffort | None = None,
     prompt_uri: str = DEFAULT_PROMPT_URI,
 ) -> ExtractionResult:
     # Replace the default request preview (a JSON dump of the raw letter, including the
@@ -127,6 +138,7 @@ def extract_genes(
         temperature=RETRY_TEMPERATURES[attempt],
         num_ctx=num_ctx,
         num_predict=num_predict,
+        reasoning_effort=reasoning_effort,
     )
     while _is_empty_result(result) and attempt < MAX_RETRIES:
         attempt += 1
@@ -147,6 +159,7 @@ def extract_genes(
             temperature=temperature,
             num_ctx=num_ctx,
             num_predict=num_predict,
+            reasoning_effort=reasoning_effort,
         )
 
     mlflow.update_current_trace(tags={"extraction_retries": str(attempt)})
