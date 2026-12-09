@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.47.0](https://github.com/bzkf/onco-analytics-on-fhir/compare/v2.46.0...v2.47.0) (2026-12-09)
+
+
+### Features
+
+* option to set the reasoning effort ([#643](https://github.com/bzkf/onco-analytics-on-fhir/issues/643)) ([ed8a376](https://github.com/bzkf/onco-analytics-on-fhir/commit/ed8a376c8af60c7ffd4d19db232912eca06e3744))
+* support CSV patho exports and external system prompt ([#607](https://github.com/bzkf/onco-analytics-on-fhir/issues/607)) ([8d7e87b](https://github.com/bzkf/onco-analytics-on-fhir/commit/8d7e87bb559bd13ceead5e87494a4c50599f6319))
+
+
+### Bug Fixes
+
+* read date column from csv import ([#644](https://github.com/bzkf/onco-analytics-on-fhir/issues/644)) ([39b2aba](https://github.com/bzkf/onco-analytics-on-fhir/commit/39b2aba292b9150e821798cdada22220a8765e48))
+
 ## [2.46.0](https://github.com/bzkf/onco-analytics-on-fhir/compare/v2.45.0...v2.46.0) (2026-12-07)
 
 
