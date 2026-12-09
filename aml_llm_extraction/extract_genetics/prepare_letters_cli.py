@@ -14,7 +14,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Source is a parquet export of XML clinical documents (--parquet-file, "
             "M5_Therapie/M5_Diagnosen sections), a tumor documentation Excel export "
             "(--excel-file, PatID/Histologie/Molekularpatho/Immunhisto/Risikostrat. columns), "
-            "or a pathology report CSV export (--csv-file, PID/Befundtext columns)."
+            "or a pathology report CSV export (--csv-file, PID/Befundtext/medizinischesdatum "
+            "columns)."
         ),
     )
     source = parser.add_mutually_exclusive_group(required=True)
@@ -34,8 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument(
         "--csv-file",
         type=Path,
-        help="Comma-separated pathology report export (UTF-8) with columns PID and "
-        "Befundtext; other columns (e.g. DIAGKURZ, SendingApplication) are ignored",
+        help="Comma-separated pathology report export (UTF-8) with columns PID, "
+        "Befundtext and medizinischesdatum (the document date); other columns (e.g. "
+        "DIAGKURZ, SendingApplication) are ignored",
     )
     parser.add_argument(
         "--output-dir",

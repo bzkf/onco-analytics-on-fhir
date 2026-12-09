@@ -29,17 +29,22 @@ def write_letter(letter: LetterDocument, path: Path) -> None:
     )
 
 
-def _letter_stem(letter: LetterDocument, idx: object) -> str:
+def _letter_stem(letter: LetterDocument, idx: object, *, always_index: bool = False) -> str:
     date_part = sanitize_for_filename(letter.document_date) if letter.document_date else None
     parts = [sanitize_for_filename(letter.patient_id)]
     if letter.account_id:
         parts.append(sanitize_for_filename(letter.account_id))
-    parts.append(date_part or str(idx))
+    if date_part:
+        parts.append(date_part)
+    if always_index or not date_part:
+        parts.append(str(idx))
     return "_".join(parts)
 
 
-def _write_letter_file(letter: LetterDocument, output_dir: Path, idx: object) -> None:
-    stem = _letter_stem(letter, idx)
+def _write_letter_file(
+    letter: LetterDocument, output_dir: Path, idx: object, *, always_index: bool = False
+) -> None:
+    stem = _letter_stem(letter, idx, always_index=always_index)
     write_letter(letter, output_dir / f"{stem}.yaml")
 
 
@@ -113,7 +118,9 @@ def process_csv(
             )
             continue
 
-        _write_letter_file(letter, output_dir, idx)
+        # A patient can have several reports on the same date and the CSV has no
+        # account id, so the row number keeps their filenames apart.
+        _write_letter_file(letter, output_dir, idx, always_index=True)
         written += 1
 
     return written
