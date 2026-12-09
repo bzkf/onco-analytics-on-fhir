@@ -155,6 +155,10 @@ Options:
 - `--overwrite` — reprocess letters that already have a result file
 - `--num-ctx` — Ollama context window size in tokens (default: `32000`)
 - `--num-predict` — max tokens the model may generate for one response (default: `16000`)
+- `--reasoning-effort` — `none`, `low`, `medium` or `high`: how much reasoning models
+  (e.g. Qwen3, gpt-oss, DeepSeek-R1) think before answering, sent as `reasoning_effort`.
+  `none` turns thinking off (Ollama maps it to `think: false`). Unset by default, so the
+  model's default applies
 - `--system-prompt-file` — plain-text (`.txt`, UTF-8) file whose content replaces the
   built-in system prompt (see [Prompt registry](#prompt-registry))
 - `--mlflow-tracking-uri` — MLflow tracking URI (default: local `sqlite:///mlflow.db`)
