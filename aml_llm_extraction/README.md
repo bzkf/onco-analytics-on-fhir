@@ -116,13 +116,16 @@ trying out `prepare-letters --excel-file` without real patient data.
 ### Option C: pathology report CSV export
 
 Source documents can also come from a comma-separated, UTF-8 encoded CSV export of
-pathology reports with the columns `Befundtext,PID,DIAGKURZ,SendingApplication`,
-of which two are used:
+pathology reports with the columns
+`Befundtext,PID,DIAGKURZ,SendingApplication,medizinischesdatum`, of which three are used:
 
 - `PID` — patient id; it becomes the letter's `patient_id`, and so the `patient_mrn`
   column of the combined CSVs
 - `Befundtext` — the pathology report, as a direct text export; searched for gene, karyotype, and ELN risk
   findings
+- `medizinischesdatum` — the report's medical date; it becomes the letter's
+  `document_date` (passed through verbatim), so the `document_date` column of the combined
+  CSVs, and the fallback `date` for findings the report text doesn't date itself
 
 `DIAGKURZ` and `SendingApplication` are currently ignored.
 
@@ -131,12 +134,13 @@ uv run prepare-letters --csv-file data/befunde.csv --output-dir data/letters
 ```
 
 Each row becomes one letter, so a patient with several reports gets several letters
-(`<PID>_<row>.yaml`). Rows without a `PID` or with an empty `Befundtext` are skipped with a
+(`<PID>_<medizinischesdatum>_<row>.yaml`, or `<PID>_<row>.yaml` when the date is empty). Rows without a `PID` or with an empty `Befundtext` are skipped with a
 warning. All columns are read as text, so patient ids keep any leading zeros. Unlike the
 Excel export, the report text is passed through verbatim — no markup is stripped, so lab
-values such as `VAF <5%` survive. This source has no document date, account id, or
-XML/Excel-specific fields; all of those are `null`, so findings fall back to a `null`
-`date` unless the report text itself dates them.
+values such as `VAF <5%` survive. This source has no account id or XML/Excel-specific
+fields; all of those are `null`. A row with an empty `medizinischesdatum` gets a `null`
+`document_date`, so its findings fall back to a `null` `date` unless the report text
+itself dates them.
 
 ## Step 2: extract findings
 

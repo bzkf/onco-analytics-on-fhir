@@ -199,8 +199,8 @@ class LetterDocument(BaseModel):
     document_date: str | None = Field(
         default=None,
         description=(
-            "Document save date (parquet column 'lastsaveddatetime', or Excel column "
-            "'Dokumentdatum')"
+            "Document save date (parquet column 'lastsaveddatetime', Excel column "
+            "'Dokumentdatum', or CSV column 'medizinischesdatum')"
         ),
     )
     letter_status: str | None = Field(

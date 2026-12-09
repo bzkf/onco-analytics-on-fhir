@@ -4,6 +4,7 @@ from .models import LetterDocument
 
 PATIENT_ID_COLUMN = "PID"
 REPORT_TEXT_COLUMN = "Befundtext"
+DOCUMENT_DATE_COLUMN = "medizinischesdatum"
 
 
 def _cell_str(value: object) -> str | None:
@@ -27,5 +28,6 @@ def build_letter(row: dict) -> LetterDocument | None:
     return LetterDocument(
         source_type="csv",
         patient_id=patient_id,
+        document_date=_cell_str(row.get(DOCUMENT_DATE_COLUMN)),
         befund_text=befund_text,
     )
