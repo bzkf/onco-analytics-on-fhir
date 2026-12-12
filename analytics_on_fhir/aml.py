@@ -682,9 +682,12 @@ class AMLStudy:
             ("loinc_code", f"code.{loinc_coding}.code"),
             ("loinc_display", f"code.{loinc_coding}.display"),
             ("lab_code_text", "code.text"),
+            # the first available of these: the union alone returns a list if both
+            # effective[x] and issued are set
             (
                 "lab_dateTime",
-                "effectiveDateTime[0] | effectivePeriod.start | effectiveInstant | issued",
+                "(effectiveDateTime[0] | effectivePeriod.start | effectiveInstant | issued)"
+                + ".first()",
             ),
             ("lab_quantity_value", "valueQuantity.value"),
             ("lab_quantity_unit", "valueQuantity.code"),
@@ -964,8 +967,9 @@ class AMLStudy:
                 ("intent", "MedicationRequest.intent"),
                 (
                     "datetime",
-                    "MedicationRequest.dosageInstruction.timing.event.first() "
-                    + "| MedicationRequest.authoredOn",
+                    # the first timing event, otherwise when the request was authored
+                    "(MedicationRequest.dosageInstruction.timing.event.first() "
+                    + "| MedicationRequest.authoredOn).first()",
                 ),
                 ("dosage", "MedicationRequest.dosageInstruction"),
                 (
@@ -2486,6 +2490,7 @@ class AMLStudy:
         columns_to_hash = [
             "observation_id",
             "observation_patient_reference",
+            "observation_condition_reference",
             "patient_mrn",
             "patient_id",
         ]
