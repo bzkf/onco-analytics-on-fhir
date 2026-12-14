@@ -16,7 +16,11 @@ import numpy as np
 import pandas as pd
 import requests
 import urllib3
-from fhir_constants import FHIR_SYSTEM_LOINC, FHIR_SYSTEMS_CONDITION_ASSERTED_DATE
+from fhir_constants import (
+    FHIR_CODE_SYSTEM_VITALSTATUS,
+    FHIR_SYSTEM_LOINC,
+    FHIR_SYSTEMS_CONDITION_ASSERTED_DATE,
+)
 from fhir_pyrate import Ahoy, Pirate
 from loguru import logger
 from more_itertools import chunked
@@ -92,8 +96,13 @@ DATA_DICTIONARY = {
         "icd_code": "ICD-10-GM diagnosis code for AML",
         "diagnosis_recordedDate": "Date/time when the diagnosis was recorded in the system",
         "diagnosis_onsetDateTime": "Date/time when the symptoms for the specific diagnosis began",
-        "deceased_boolean": "Boolean flag indicating whether the patient is deceased",
-        "deceased_dateTime": "Recorded date/time of patient death",
+        "deceased_boolean": "Boolean flag indicating whether the patient is deceased. True if "
+        + "Patient.deceasedBoolean is true or a MII vital status Observation in the FHIR server "
+        + "has the code 'T' (deceased)",
+        "deceased_dateTime": "Recorded date/time of patient death. Taken from the OBDS death or "
+        + "vital status data if available, then from Patient.deceasedDateTime and finally from "
+        + "the effective date of the earliest MII vital status Observation with code 'T' "
+        + "(the date the death was documented, not necessarily the date of death)",
         "deceased": "Derived column: true if deceased_boolean or deceased_dateTime is set",
         "patient_mrn": "Medical Record Number of the patient (Patient ID from Patient.identifier)",
         "birth_date": "Patient birth date",
@@ -102,7 +111,8 @@ DATA_DICTIONARY = {
         + "OBDS deaths data)",
         "cause_of_death": "Cause of death encoded as an ICD-10 code (from OBDS deaths data)",
         "last_follow_up_datetime": "Date/time of the last recorded vital status of 'alive' for the "
-        + "patient (from OBDS vital status data)",
+        + "patient, in UTC. The latest of the OBDS vital status data and the MII vital status "
+        + "Observations in the FHIR server",
     },
     "aml_all_labs": {
         "observation_id": "Unique identifier of the Observation resource",
@@ -243,6 +253,18 @@ def _clean_patient_mrn(value):
 
 def _clean_patient_mrn_series(series: pd.Series) -> pd.Series:
     return series.apply(_clean_patient_mrn).astype("string")
+
+
+def _to_utc(series: pd.Series) -> pd.Series:
+    # FHIR dateTimes are either partial dates without a time zone ("2024-05") or full
+    # timestamps with one. Comparing or sorting such a mix fails, so normalize to UTC.
+    # coerce, because some sources use 9999-12-31, which is out of bounds for pandas
+    return pd.to_datetime(series, errors="coerce", utc=True, format="ISO8601")
+
+
+def _latest_datetime(*series: pd.Series) -> pd.Series:
+    # the latest of the given datetimes per row, ignoring missing values
+    return pd.concat([_to_utc(s) for s in series], axis=1).max(axis=1)
 
 
 def _is_deceased(df: pd.DataFrame) -> pd.Series:
@@ -406,6 +428,8 @@ class AMLStudy:
             merged_df["deceased_dateTime"], format="ISO8601", errors="raise"
         )
 
+        merged_df = self.join_fhir_vitalstatus(merged_df)
+
         merged_df["deceased"] = _is_deceased(merged_df)
 
         existing_mrns = set(merged_df["patient_mrn"].dropna().unique())
@@ -496,11 +520,16 @@ class AMLStudy:
                     ["patient_mrn", "last_follow_up_datetime"]
                 ]
             )
-            follow_up_df = follow_up_df[follow_up_df["patient_mrn"].isin(existing_mrns)]
-            if not follow_up_df.empty:
-                merged_df = merged_df.merge(follow_up_df, on="patient_mrn", how="left")
-            else:
-                merged_df["last_follow_up_datetime"] = pd.NaT
+            follow_up_df = follow_up_df[follow_up_df["patient_mrn"].isin(existing_mrns)].rename(
+                columns={"last_follow_up_datetime": "obds_last_follow_up_datetime"}
+            )
+            merged_df = merged_df.merge(follow_up_df, on="patient_mrn", how="left")
+            # the FHIR vital status Observations may have set one already: the latest one wins
+            merged_df["last_follow_up_datetime"] = _latest_datetime(
+                merged_df.get("last_follow_up_datetime", pd.Series(pd.NaT, index=merged_df.index)),
+                merged_df["obds_last_follow_up_datetime"],
+            )
+            merged_df = merged_df.drop(columns=["obds_last_follow_up_datetime"])
 
         merged_df.to_csv(os.path.join(self.output_dir, "aml_all_patients.csv"), index=False)
 
@@ -523,6 +552,132 @@ class AMLStudy:
         self.extract_conditions(patient_list=patient_list)
         self.extract_labs(patient_list=patient_list)
         self.extract_procedures(patient_list=patient_list)
+
+    def extract_fhir_vitalstatus(self, patient_list) -> pd.DataFrame:
+        """
+        Fetches the MII vital status Observations (LOINC 67162-8) of the given patients.
+        Some sites document a patient's death there instead of in Patient.deceased[x].
+        """
+        all_vitalstatus = []
+        for chunk in chunked(patient_list, self.settings.fhir.chunk_size):
+            chunk_df = pd.DataFrame({"subject_list": [",".join(chunk)]})
+            vitalstatus_chunk = self.search.trade_rows_for_dataframe(
+                df=chunk_df,
+                resource_type="Observation",
+                request_params={
+                    "code": f"{FHIR_SYSTEM_LOINC}|67162-8",
+                    "_count": self.settings.fhir.page_count,
+                    "_elements": "subject,status,effective,value",
+                },
+                df_constraints={
+                    "subject": "subject_list",
+                },
+                with_ref=False,
+                fhir_paths=[
+                    ("observation_patient_reference", "subject.reference"),
+                    ("status", "status"),
+                    ("effective_dateTime", "effectiveDateTime"),
+                    (
+                        "vitalstatus_code",
+                        "valueCodeableConcept.coding"
+                        + f".where(system='{FHIR_CODE_SYSTEM_VITALSTATUS}').first().code",
+                    ),
+                ],
+            )
+            if len(vitalstatus_chunk) > 0:
+                all_vitalstatus.append(vitalstatus_chunk)
+
+        columns = [
+            "observation_patient_reference",
+            "status",
+            "effective_dateTime",
+            "vitalstatus_code",
+        ]
+        if not all_vitalstatus:
+            return pd.DataFrame(columns=columns)
+
+        return pd.concat(all_vitalstatus, ignore_index=True).reindex(columns=columns)
+
+    def join_fhir_vitalstatus(self, merged_df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Marks patients as deceased if any of their MII vital status Observations has the code
+        'T' (Patient verstorben). The effective date of these Observations is when the vital
+        status was documented, not the date of death, so it is only used as the
+        deceased_dateTime if no other source has one. The OBDS data joined later takes
+        precedence over it as well.
+
+        The latest Observation with the code 'L' (Patient lebt) is set as the
+        last_follow_up_datetime. If the OBDS vital status data has one as well, the later of
+        the two is used.
+        """
+        patient_list = merged_df["condition_patient_reference"].dropna().drop_duplicates()
+        vitalstatus_df = self.extract_fhir_vitalstatus(patient_list)
+        vitalstatus_df = vitalstatus_df[
+            ~vitalstatus_df["status"].isin(["entered-in-error", "cancelled"])
+        ]
+
+        deceased_vs_df = (
+            vitalstatus_df[vitalstatus_df["vitalstatus_code"] == "T"]
+            .assign(effective_dateTime=lambda df: _to_utc(df["effective_dateTime"]))
+            # the earliest documentation of the death is the closest to the actual date of death
+            .sort_values("effective_dateTime", na_position="last")
+            .drop_duplicates(subset=["observation_patient_reference"], keep="first")
+            .rename(
+                columns={
+                    "observation_patient_reference": "condition_patient_reference",
+                    "effective_dateTime": "fhir_vs_death_dateTime",
+                }
+            )[["condition_patient_reference", "fhir_vs_death_dateTime"]]
+        )
+
+        follow_up_vs_df = (
+            vitalstatus_df[vitalstatus_df["vitalstatus_code"] == "L"]
+            .assign(effective_dateTime=lambda df: _to_utc(df["effective_dateTime"]))
+            .dropna(subset=["effective_dateTime"])
+            .sort_values("effective_dateTime")
+            .drop_duplicates(subset=["observation_patient_reference"], keep="last")
+            .rename(
+                columns={
+                    "observation_patient_reference": "condition_patient_reference",
+                    "effective_dateTime": "last_follow_up_datetime",
+                }
+            )[["condition_patient_reference", "last_follow_up_datetime"]]
+        )
+
+        logger.info(
+            "Found {} vital status Observations in the FHIR server, {} patients are "
+            + "documented as deceased and {} as alive in them",
+            len(vitalstatus_df),
+            len(deceased_vs_df),
+            len(follow_up_vs_df),
+        )
+
+        if not follow_up_vs_df.empty:
+            merged_df = merged_df.merge(
+                follow_up_vs_df, on="condition_patient_reference", how="left"
+            )
+
+        if deceased_vs_df.empty:
+            return merged_df
+
+        merged_df = merged_df.merge(deceased_vs_df, on="condition_patient_reference", how="left")
+        # the merge result is NaN (not False) for patients without a vital status Observation
+        is_deceased_in_vs = merged_df["condition_patient_reference"].isin(
+            deceased_vs_df["condition_patient_reference"]
+        )
+        merged_df["deceased_boolean"] = (
+            merged_df["deceased_boolean"].astype("boolean").fillna(False).astype(bool)
+            | is_deceased_in_vs
+        )
+        date_mask = (
+            merged_df["deceased_dateTime"].isna() & merged_df["fhir_vs_death_dateTime"].notna()
+        )
+        # `where` instead of `.loc` assignment, as the two columns may differ in time zone
+        # awareness, which a `.loc` assignment into a datetime64 column rejects
+        merged_df["deceased_dateTime"] = merged_df["deceased_dateTime"].where(
+            ~date_mask, merged_df["fhir_vs_death_dateTime"]
+        )
+        return merged_df.drop(columns=["fhir_vs_death_dateTime"])
 
     def extract_encounters(self, patient_list):
         patient_df = pd.read_csv(
