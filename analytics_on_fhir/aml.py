@@ -245,6 +245,16 @@ def _clean_patient_mrn_series(series: pd.Series) -> pd.Series:
     return series.apply(_clean_patient_mrn).astype("string")
 
 
+def _is_deceased(df: pd.DataFrame) -> pd.Series:
+    # deceased_boolean is missing for most patients: treat that as False, not as unknown.
+    # A plain `deceased_boolean | deceased_dateTime.notna()` evaluates to False when
+    # deceased_boolean is missing, even if a deceased_dateTime is set.
+    return (
+        df["deceased_boolean"].astype("boolean").fillna(False).astype(bool)
+        | df["deceased_dateTime"].notna()
+    )
+
+
 class AMLStudy:
     def __init__(self, settings: Settings, data: DataSource):
         self.settings = settings
@@ -396,9 +406,7 @@ class AMLStudy:
             merged_df["deceased_dateTime"], format="ISO8601", errors="raise"
         )
 
-        merged_df["deceased"] = (
-            merged_df["deceased_boolean"] | merged_df["deceased_dateTime"].notna()
-        )
+        merged_df["deceased"] = _is_deceased(merged_df)
 
         existing_mrns = set(merged_df["patient_mrn"].dropna().unique())
 
@@ -435,9 +443,7 @@ class AMLStudy:
             merged_df.loc[death_mask, "deceased_dateTime"] = merged_df.loc[
                 death_mask, "death_dateTime"
             ]
-            merged_df["deceased"] = (
-                merged_df["deceased_boolean"] | merged_df["deceased_dateTime"].notna()
-            )
+            merged_df["deceased"] = _is_deceased(merged_df)
             merged_df = merged_df.drop(columns=["death_dateTime"])
 
         obds_vitalstatus_path = os.path.join(self.output_dir, "df_obds_vitalstatus.csv")
@@ -471,9 +477,7 @@ class AMLStudy:
                 merged_df.loc[death_mask, "deceased_dateTime"] = merged_df.loc[
                     death_mask, "vs_death_dateTime"
                 ]
-                merged_df["deceased"] = (
-                    merged_df["deceased_boolean"] | merged_df["deceased_dateTime"].notna()
-                )
+                merged_df["deceased"] = _is_deceased(merged_df)
                 merged_df = merged_df.drop(columns=["vs_death_dateTime"])
 
             # coerce timestamp due to:
