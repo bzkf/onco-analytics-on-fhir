@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -249,7 +249,7 @@ requires-dist = [
     { name = "more-itertools", specifier = "==10.8.0" },
     { name = "openpyxl", specifier = "==3.1.5" },
     { name = "pandas", specifier = "==2.3.3" },
-    { name = "pathling", specifier = "==9.8.0" },
+    { name = "pathling", specifier = "==10.0.0" },
     { name = "plotly", specifier = "==6.9.0" },
     { name = "polars", specifier = "==1.44.2" },
     { name = "pyarrow", specifier = ">=12.0.0" },
@@ -2425,7 +2425,7 @@ wheels = [
 
 [[package]]
 name = "pathling"
-version = "9.8.0"
+version = "10.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -2434,9 +2434,9 @@ dependencies = [
     { name = "pyspark" },
     { name = "rich" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f7/27/1ea7ec48a1a414d2e1eb703c1995d6951b899787fb33e83f74d2e5be68cd/pathling-9.8.0.tar.gz", hash = "sha256:6de95480013f46f1198c28aa85ce4545ccaf0e072e2140f41c9231538c1485d2", size = 92973, upload-time = "2026-06-20T08:49:03.131Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5e/a1/8f7e2445faa311297e7f10d244dd7b39e2053b2fbc4f6dc09f6f698100f3/pathling-10.0.0.tar.gz", hash = "sha256:0c9e849326111f130f29106973225f5c28cd0ba87c8b506ee0cf9020f6cabe5e", size = 112707, upload-time = "2026-10-21T05:43:35.495Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d1/bb/d06da5b45df92dc79531d57176dd61910a036be2bce6bedd804e81de5b27/pathling-9.8.0-py3-none-any.whl", hash = "sha256:05e29db5c9fdcd50977953712f3e39b8279497ffe766cc1255b4a2b0bfa7ff9d", size = 129895, upload-time = "2026-06-20T08:49:01.94Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/41/96731bbf4bbe79eb2be2ef97c3abd5dfb2af9bfb572ce394deffa789f95d/pathling-10.0.0-py3-none-any.whl", hash = "sha256:dbcec396aeb158b0740e6c7a86165f443278ebd845871dcf6b84cd781f08e166", size = 151126, upload-time = "2026-10-21T05:43:34.325Z" },
 ]
 
 [[package]]

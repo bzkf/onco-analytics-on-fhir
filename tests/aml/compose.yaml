@@ -1,0 +1,14 @@
+services:
+  blaze:
+    image: ghcr.io/samply/blaze:1.6.2
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx4g"
+      BASE_URL: "http://localhost:8090"
+      ENFORCE_REFERENTIAL_INTEGRITY: "false"
+    ports:
+      - "127.0.0.1:8090:8080"
+    volumes:
+      - "blaze-data:/app/data"
+
+volumes:
+  blaze-data: {}

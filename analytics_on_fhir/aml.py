@@ -7,23 +7,19 @@ import os
 import re
 import secrets
 import shutil
-import tempfile
 import zipfile
 from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import requests
-import urllib3
 from fhir_constants import FHIR_SYSTEM_LOINC, FHIR_SYSTEMS_CONDITION_ASSERTED_DATE
-from fhir_pyrate import Ahoy, Pirate
 from loguru import logger
-from more_itertools import chunked
 from pathling.datasource import DataSource
+from pyspark.sql import Column
+from pyspark.sql import DataFrame as SparkDataFrame
 from pyspark.sql import functions as F
 from settings import Settings
-from urllib3 import Retry
 from utils import save_final_df, write_export_metadata
 from views import (
     vitalstatus_view,
@@ -89,7 +85,8 @@ DATA_DICTIONARY = {
         + "Only set if the observation has no LOINC code",
         "lab_code_text": "Free-text description of the laboratory observation "
         + "(Observation.code.text)",
-        "lab_dateTime": "Date/time when the laboratory measurement was taken",
+        "lab_dateTime": "Date/time when the laboratory measurement was taken (effective[x]), "
+        + "or else when the result was issued",
         "lab_quantity_value": "Numeric value of the laboratory measurement",
         "lab_quantity_unit": "Unit of the laboratory measurement",
         "lab_codeableconcept_code": "Code of the lab value result (if applicable). The SNOMED CT "
@@ -219,58 +216,83 @@ def _clean_patient_mrn_series(series: pd.Series) -> pd.Series:
     return series.apply(_clean_patient_mrn).astype("string")
 
 
+def _to_pandas(sdf: SparkDataFrame) -> pd.DataFrame:
+    """Collects a (small enough) Spark DataFrame into pandas via Arrow."""
+    return sdf.toArrow().to_pandas()
+
+
+def _format_instant(column) -> Column:
+    """FHIR instants (e.g. Observation.issued) are encoded as Spark timestamps: render them as
+    ISO 8601 strings with offset, like the dateTime values."""
+    return F.date_format(column, "yyyy-MM-dd'T'HH:mm:ssXXX")
+
+
+def _clean_encoded_element(node):
+    """Turns a Pathling-encoded FHIR element (parsed from to_json) back into plain FHIR JSON.
+
+    Removes Pathling's internal fields (_fid, _value_canonicalized, ...) and applies the
+    <name>_scale fields to their decimals, so 97.200000 with value_scale 1 becomes 97.2.
+    """
+    if isinstance(node, list):
+        return [c for c in (_clean_encoded_element(v) for v in node) if c is not None]
+    if not isinstance(node, dict):
+        return node
+    cleaned = {}
+    for key, value in node.items():
+        if key.startswith("_") or (key.endswith("_scale") and key[: -len("_scale")] in node):
+            continue
+        scale = node.get(f"{key}_scale")
+        if isinstance(value, Decimal) and isinstance(scale, int):
+            value = value.quantize(Decimal(1).scaleb(-scale))
+            value = int(value) if scale == 0 else float(value)
+        value = _clean_encoded_element(value)
+        if value is None or value == [] or value == {}:
+            continue
+        cleaned[key] = value
+    return cleaned or None
+
+
+def _encoded_element_to_json(value: str | None) -> str | None:
+    """Converts the to_json() output of an encoded FHIR element to FHIR JSON. A single element
+    is unwrapped from its list, as FHIRPath evaluated by fhir_pyrate used to return it."""
+    if not isinstance(value, str):
+        return None
+    element = _clean_encoded_element(json.loads(value, parse_float=Decimal))
+    if isinstance(element, list) and len(element) == 1:
+        element = element[0]
+    if element is None:
+        return None
+    return json.dumps(element, default=lambda o: float(o) if isinstance(o, Decimal) else str(o))
+
+
+def _as_list(value) -> list:
+    """A collection column value (array or None) as a list."""
+    return [] if value is None or isinstance(value, float) else list(value)
+
+
+def _patient_mrn_lookup(patient_df: pd.DataFrame) -> pd.Series:
+    """Maps condition_patient_reference to the (first, if several) patient MRN."""
+    return (
+        patient_df[["condition_patient_reference", "patient_mrn"]]
+        .assign(patient_mrn=lambda x: _clean_patient_mrn_series(x["patient_mrn"]))
+        .sort_values("patient_mrn")
+        .drop_duplicates(subset=["condition_patient_reference"], keep="first")
+        .set_index("condition_patient_reference")["patient_mrn"]
+    )
+
+
+def _is_deceased(df: pd.DataFrame) -> pd.Series:
+    # deceased_boolean is missing for most patients: treat that as False, not as unknown
+    return (
+        df["deceased_boolean"].astype("boolean").fillna(False).astype(bool)
+        | df["deceased_dateTime"].notna()
+    )
+
+
 class AMLStudy:
     def __init__(self, settings: Settings, data: DataSource):
         self.settings = settings
         self.data = data
-
-        # not strictly needed since their names match the default env variable names expected
-        os.environ["FHIR_USER"] = settings.fhir.user
-        os.environ["FHIR_PASSWORD"] = settings.fhir.password
-
-        logger.info(f"FHIR TLS verification is set to {settings.fhir.tls_verify}")
-
-        session = requests.Session()
-        session.verify = settings.fhir.tls_verify
-
-        if not settings.fhir.tls_verify:
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            # fhir_pyrate's TokenAuth creates its own internal session that does
-            # not inherit verify=False from the session we pass in. Patching
-            # Session.__init__ ensures every session created afterwards
-            # (including the internal token session) also disables SSL verification.
-            _orig_session_init = requests.Session.__init__
-
-            def _patched_session_init(self, *args, **kwargs):
-                _orig_session_init(self, *args, **kwargs)
-                self.verify = False
-
-            requests.Session.__init__ = _patched_session_init
-
-        auth = Ahoy(
-            auth_type=settings.fhir.auth_type,
-            auth_method="env",
-            auth_url=settings.fhir.token_auth_url,
-            refresh_url=settings.fhir.token_refresh_url,
-            session=session,
-            token=settings.fhir.token,
-        )
-
-        if settings.fhir.base_url is None:
-            raise ValueError("FHIR server URL is not set")
-
-        retries = Retry(
-            total=settings.fhir.retries,
-            backoff_factor=0.1,
-        )
-
-        self.search = Pirate(
-            auth=auth,
-            base_url=settings.fhir.base_url,
-            print_request_url=settings.fhir.print_request_urls,
-            num_processes=settings.fhir.num_processes,
-            retry_requests=retries,
-        )
 
         self.output_dir = os.path.join(settings.results_directory_path, settings.study_name.value)
 
@@ -290,56 +312,88 @@ class AMLStudy:
                 index=False,
             )
 
+    def _has_resource_type(self, resource_type: str) -> bool:
+        if resource_type in self.data.resource_types():
+            return True
+        logger.warning(f"The data source contains no {resource_type} resources")
+        return False
+
+    def _of_patients(
+        self, sdf: SparkDataFrame, reference_column: str, patient_list
+    ) -> SparkDataFrame:
+        """Keeps only the rows whose reference_column is one of the patient references."""
+        patients = self.data.spark.createDataFrame(
+            [(reference,) for reference in dict.fromkeys(patient_list)],
+            schema=f"{reference_column} string",
+        )
+        return sdf.join(F.broadcast(patients), on=reference_column, how="left_semi").select(
+            sdf.columns
+        )
+
     def extract_patients(self):
         # make sure PATIENT_IDENTIFIER_SYSTEM is set
         if self.settings.fhir.patient_identifier_system is None:
             raise KeyError("Please set the variable FHIR_PATIENT_IDENTIFIER_SYSTEM")
 
         # using icd_codes_aml.csv as input, finding all patients with requested diagnosis
-        condition_df = pd.read_csv(HERE / "icd_codes_aml.csv")
+        icd_codes = pd.read_csv(HERE / "icd_codes_aml.csv", dtype=str)["icd_code"].dropna()
 
-        codes = ",".join(f"{FHIR_CODE_SYSTEM_ICD10}|" + c for c in condition_df["icd_code"])
-
-        condition_patient_df = self.search.steal_bundles_to_dataframe(
-            resource_type="Condition",
-            request_params={
-                "code": codes,
-                "_elements": "subject, code, recordedDate, onset",
-                "_include": "Condition:patient",
-                "_count": self.settings.fhir.page_count,
-            },
-            fhir_paths=[
-                ("condition_id", "Condition.id"),
-                ("condition_patient_reference", "Condition.subject.reference"),
-                (
-                    "icd_code",
-                    f"Condition.code.coding.where(system='{FHIR_CODE_SYSTEM_ICD10}')"
-                    + ".first().code",
-                ),
-                ("diagnosis_recordedDate", "Condition.recordedDate[0]"),
-                ("diagnosis_onsetDateTime", "Condition.onsetDateTime"),
-                ("deceased_boolean", "Patient.deceasedBoolean"),
-                ("deceased_dateTime", "Patient.deceasedDateTime[0]"),
-                ("patient_id", "Patient.id"),
-                (
-                    "patient_mrn",
-                    "Patient.identifier.where("
-                    + f"system='{self.settings.fhir.patient_identifier_system}').value",
-                ),
-                ("birth_date", "Patient.birthDate"),
-                ("gender", "Patient.gender"),
+        icd10_coding = f"code.coding.where(system='{FHIR_CODE_SYSTEM_ICD10}')"
+        conditions = self.data.view(
+            "Condition",
+            select=[
+                {
+                    "column": [
+                        {"name": "condition_id", "path": "id"},
+                        {"name": "condition_patient_reference", "path": "subject.reference"},
+                        {"name": "icd_code", "path": f"{icd10_coding}.first().code"},
+                        {"name": "diagnosis_recordedDate", "path": "recordedDate"},
+                        {"name": "diagnosis_onsetDateTime", "path": "onset.ofType(dateTime)"},
+                        {"name": "patient_key", "path": "subject.getReferenceKey()"},
+                        {"name": "icd_codes", "path": f"{icd10_coding}.code", "collection": True},
+                    ]
+                }
             ],
         )
+        # like the FHIR search Condition?code=<system>|<code>,...: any of the ICD-10 codings
+        conditions = conditions.where(
+            F.arrays_overlap("icd_codes", F.array(*[F.lit(code) for code in icd_codes]))
+        ).drop("icd_codes")
 
-        # merging patient + condition dataframes, removing duplicates, cleaning and saving merged_df
-        if len(condition_patient_df) > 0:
-            patient_df = condition_patient_df["Patient"].drop_duplicates(subset=["patient_id"])
-            patient_df["patient_mrn"] = _clean_patient_mrn_series(patient_df["patient_mrn"])
-            condition_df = condition_patient_df["Condition"]
-        else:
+        patients = self.data.view(
+            "Patient",
+            select=[
+                {
+                    "column": [
+                        {"name": "patient_key", "path": "getResourceKey()"},
+                        {"name": "deceased_boolean", "path": "deceased.ofType(boolean)"},
+                        {"name": "deceased_dateTime", "path": "deceased.ofType(dateTime)"},
+                        {"name": "patient_id", "path": "id"},
+                        {
+                            "name": "patient_mrn",
+                            "path": "identifier.where("
+                            + f"system='{self.settings.fhir.patient_identifier_system}')"
+                            + ".value.first()",
+                        },
+                        {"name": "birth_date", "path": "birthDate"},
+                        {"name": "gender", "path": "gender"},
+                    ]
+                }
+            ],
+        )
+        # the Patients referenced by the AML diagnoses (_include=Condition:patient)
+        patients = patients.join(
+            conditions.select("patient_key").distinct(), on="patient_key", how="left_semi"
+        ).drop("patient_key")
+
+        condition_df = _to_pandas(conditions.drop("patient_key"))
+        if len(condition_df) == 0:
             logger.info("Found no patients to given AML ICD codes.")
             return
+        patient_df = _to_pandas(patients).drop_duplicates(subset=["patient_id"])
+        patient_df["patient_mrn"] = _clean_patient_mrn_series(patient_df["patient_mrn"])
 
+        # merging patient + condition dataframes, removing duplicates, cleaning and saving merged_df
         condition_df["condition_patient_reference_without_type"] = condition_df[
             "condition_patient_reference"
         ].str.replace("Patient/", "", regex=False)
@@ -356,23 +410,11 @@ class AMLStudy:
 
         # merging deceased columns into one column 'deceased' (true if deceased_dateTime
         # is set OR deceased_boolean is true)
-
-        if "deceased_boolean" not in merged_df.columns:
-            merged_df["deceased_boolean"] = False
-
-        if "deceased_dateTime" not in merged_df.columns:
-            merged_df["deceased_dateTime"] = pd.NaT
-
-        if "diagnosis_onsetDateTime" not in merged_df.columns:
-            merged_df["diagnosis_onsetDateTime"] = pd.NaT
-
         merged_df["deceased_dateTime"] = pd.to_datetime(
             merged_df["deceased_dateTime"], format="ISO8601", errors="raise"
         )
 
-        merged_df["deceased"] = (
-            merged_df["deceased_boolean"] | merged_df["deceased_dateTime"].notna()
-        )
+        merged_df["deceased"] = _is_deceased(merged_df)
 
         existing_mrns = set(merged_df["patient_mrn"].dropna().unique())
 
@@ -409,9 +451,7 @@ class AMLStudy:
             merged_df.loc[death_mask, "deceased_dateTime"] = merged_df.loc[
                 death_mask, "death_dateTime"
             ]
-            merged_df["deceased"] = (
-                merged_df["deceased_boolean"] | merged_df["deceased_dateTime"].notna()
-            )
+            merged_df["deceased"] = _is_deceased(merged_df)
             merged_df = merged_df.drop(columns=["death_dateTime"])
 
         obds_vitalstatus_path = os.path.join(self.output_dir, "df_obds_vitalstatus.csv")
@@ -445,9 +485,7 @@ class AMLStudy:
                 merged_df.loc[death_mask, "deceased_dateTime"] = merged_df.loc[
                     death_mask, "vs_death_dateTime"
                 ]
-                merged_df["deceased"] = (
-                    merged_df["deceased_boolean"] | merged_df["deceased_dateTime"].notna()
-                )
+                merged_df["deceased"] = _is_deceased(merged_df)
                 merged_df = merged_df.drop(columns=["vs_death_dateTime"])
 
             # coerce timestamp due to:
@@ -495,63 +533,39 @@ class AMLStudy:
         self.extract_procedures(patient_list=patient_list)
 
     def extract_encounters(self, patient_list):
+        if not self._has_resource_type("Encounter"):
+            logger.info("Found no encounters to given patients.")
+            return
+
         patient_df = pd.read_csv(
             os.path.join(self.output_dir, "aml_all_patients.csv"), dtype={"patient_mrn": "string"}
         )
-        all_encs = []
 
-        for chunk in chunked(patient_list, self.settings.fhir.chunk_size):
-            chunk_df = pd.DataFrame({"subject_list": [",".join(chunk)]})
-
-            enc_df_chunk = self.search.trade_rows_for_dataframe(
-                df=chunk_df,
-                resource_type="Encounter",
-                request_params={
-                    "_count": self.settings.fhir.page_count,
-                    "_elements": "identifier, status, class, subject, period",
+        act_code_class = "class.where(system='http://terminology.hl7.org/CodeSystem/v3-ActCode')"
+        encounters = self.data.view(
+            "Encounter",
+            select=[
+                {
+                    "column": [
+                        {"name": "encounter_id", "path": "id"},
+                        {"name": "encounter_patient_reference", "path": "subject.reference"},
+                        {"name": "status", "path": "status"},
+                        {"name": "enc_class_code", "path": f"{act_code_class}.first().code"},
+                        {"name": "enc_class_display", "path": f"{act_code_class}.first().display"},
+                        {"name": "enc_period_start", "path": "period.start"},
+                        {"name": "enc_period_end", "path": "period.end"},
+                    ]
                 },
-                df_constraints={
-                    "subject": "subject_list",
-                },
-                with_ref=False,
-                fhir_paths=[
-                    ("encounter_id", "Encounter.id"),
-                    ("encounter_patient_reference", "subject.reference"),
-                    ("status", "Encounter.status"),
-                    (
-                        "enc_class_code",
-                        "class.where(system='http://terminology.hl7.org/CodeSystem/v3-ActCode').code",
-                    ),
-                    (
-                        "enc_class_display",
-                        "class.where(system='http://terminology.hl7.org/CodeSystem/v3-ActCode').display",
-                    ),
-                    (
-                        "enc_period_start",
-                        "period.start",
-                    ),
-                    (
-                        "enc_period_end",
-                        "period.end",
-                    ),
-                ],
+            ],
+        )
+        enc_df = _to_pandas(
+            self._of_patients(encounters, "encounter_patient_reference", patient_list)
+        )
+
+        if len(enc_df) > 0:
+            enc_df["patient_mrn"] = enc_df["encounter_patient_reference"].map(
+                _patient_mrn_lookup(patient_df)
             )
-
-            if len(enc_df_chunk) > 0:
-                all_encs.append(enc_df_chunk)
-
-        if all_encs:
-            enc_df = pd.concat(all_encs, ignore_index=True)
-
-            patient_mrn_lookup = (
-                patient_df[["condition_patient_reference", "patient_mrn"]]
-                .assign(patient_mrn=lambda x: _clean_patient_mrn_series(x["patient_mrn"]))
-                .sort_values("patient_mrn")
-                .drop_duplicates(subset=["condition_patient_reference"], keep="first")
-                .set_index("condition_patient_reference")["patient_mrn"]
-            )
-
-            enc_df["patient_mrn"] = enc_df["encounter_patient_reference"].map(patient_mrn_lookup)
 
             enc_df.to_csv(os.path.join(self.output_dir, "aml_all_encounters.csv"), index=False)
 
@@ -560,57 +574,41 @@ class AMLStudy:
             logger.info("Found no encounters to given patients.")
 
     def extract_conditions(self, patient_list):
-        patient_df = pd.read_csv(os.path.join(self.output_dir, "aml_all_patients.csv"))
-        all_conds = []
+        patient_df = pd.read_csv(
+            os.path.join(self.output_dir, "aml_all_patients.csv"), dtype={"patient_mrn": "string"}
+        )
 
-        for chunk in chunked(patient_list, self.settings.fhir.chunk_size):
-            chunk_df = pd.DataFrame({"subject_list": [",".join(chunk)]})
+        conditions = self.data.view(
+            "Condition",
+            select=[
+                {
+                    "column": [
+                        {"name": "condition_id", "path": "id"},
+                        {"name": "all_condition_patient_reference", "path": "subject.reference"},
+                        {
+                            "name": "icd_code",
+                            "path": f"code.coding.where(system='{FHIR_CODE_SYSTEM_ICD10}')"
+                            + ".first().code",
+                        },
+                        {"name": "diagnosis_recordedDate", "path": "recordedDate"},
+                        {"name": "diagnosis_onsetDateTime", "path": "onset.ofType(dateTime)"},
+                        {"name": "condition_encounter_reference", "path": "encounter.reference"},
+                        {
+                            "name": "condition_verificationStatus",
+                            "path": "code.coding.where("
+                            + f"system='{FHIR_CODE_SYSTEM_VERFICATIONSTATUS}').first().code",
+                        },
+                    ]
+                }
+            ],
+        )
+        con_df = _to_pandas(
+            self._of_patients(conditions, "all_condition_patient_reference", patient_list)
+        )
 
-            cond_df_chunk = self.search.trade_rows_for_dataframe(
-                df=chunk_df,
-                resource_type="Condition",
-                request_params={
-                    "_count": self.settings.fhir.page_count,
-                    "_elements": "subject, code, recordedDate, onset, encounter",
-                },
-                df_constraints={
-                    "subject": "subject_list",
-                },
-                with_ref=False,
-                fhir_paths=[
-                    ("condition_id", "id"),
-                    ("all_condition_patient_reference", "subject.reference"),
-                    (
-                        "icd_code",
-                        f"code.coding.where(system='{FHIR_CODE_SYSTEM_ICD10}')" + ".first().code",
-                    ),
-                    ("diagnosis_recordedDate", "recordedDate[0]"),
-                    ("diagnosis_onsetDateTime", "onsetDateTime"),
-                    ("condition_encounter_reference", "encounter.reference"),
-                    (
-                        "condition_verificationStatus",
-                        f"code.coding.where(system='{FHIR_CODE_SYSTEM_VERFICATIONSTATUS}')"
-                        + ".first().code",
-                    ),
-                ],
-            )
-
-            if len(cond_df_chunk) > 0:
-                all_conds.append(cond_df_chunk)
-
-        if all_conds:
-            con_df = pd.concat(all_conds, ignore_index=True)
-
-            patient_mrn_lookup = (
-                patient_df[["condition_patient_reference", "patient_mrn"]]
-                .assign(patient_mrn=lambda x: x["patient_mrn"].astype(str))
-                .sort_values("patient_mrn")
-                .drop_duplicates(subset=["condition_patient_reference"], keep="first")
-                .set_index("condition_patient_reference")["patient_mrn"]
-            )
-
+        if len(con_df) > 0:
             con_df["patient_mrn"] = con_df["all_condition_patient_reference"].map(
-                patient_mrn_lookup
+                _patient_mrn_lookup(patient_df)
             )
 
             con_df.to_csv(os.path.join(self.output_dir, "aml_all_conditions.csv"), index=False)
@@ -623,96 +621,89 @@ class AMLStudy:
         patient_df = pd.read_csv(
             os.path.join(self.output_dir, "aml_all_patients.csv"), dtype={"patient_mrn": "string"}
         )
-        all_labs = []
 
-        loinc_coding = f"coding.where(system='{FHIR_SYSTEM_LOINC}')"
-
-        # prefer the SNOMED CT coding of the value, fall back to the first coding of any system
-        value_snomed_coding = f"coding.where(system='{FHIR_CODE_SYSTEM_SNOMED}')"
-        value_coding = (
-            f"(Observation.valueCodeableConcept.{value_snomed_coding}.first()"
-            + f" | Observation.valueCodeableConcept.where({value_snomed_coding}.empty())"
-            + ".coding.first())"
-        )
-
-        fhir_paths = [
-            ("observation_id", "Observation.id"),
-            ("observation_patient_reference", "subject.reference"),
-            ("loinc_code", f"code.{loinc_coding}.code"),
-            ("loinc_display", f"code.{loinc_coding}.display"),
-            ("lab_code_text", "code.text"),
-            (
-                "lab_dateTime",
-                "effectiveDateTime[0] | effectivePeriod.start | effectiveInstant | issued",
-            ),
-            ("lab_quantity_value", "valueQuantity.value"),
-            ("lab_quantity_unit", "valueQuantity.code"),
-            ("lab_codeableconcept_code", f"{value_coding}.code"),
-            ("lab_codeableconcept_system", f"{value_coding}.system"),
-        ]
-
+        loinc_coding = f"code.coding.where(system='{FHIR_SYSTEM_LOINC}').first()"
+        value_coding = "value.ofType(CodeableConcept).coding"
+        value_snomed_coding = f"{value_coding}.where(system='{FHIR_CODE_SYSTEM_SNOMED}').first()"
         lab_fallback_code_system = self.settings.aml.lab_fallback_code_system
+        custom_coding = f"code.coding.where(system='{lab_fallback_code_system}').first()"
+
+        columns = [
+            {"name": "observation_id", "path": "id"},
+            {"name": "observation_patient_reference", "path": "subject.reference"},
+            {"name": "loinc_code", "path": f"{loinc_coding}.code"},
+            {"name": "loinc_display", "path": f"{loinc_coding}.display"},
+            {"name": "lab_code_text", "path": "code.text"},
+            {"name": "effective_datetime", "path": "effective.ofType(dateTime)"},
+            {"name": "effective_period_start", "path": "effective.ofType(Period).start"},
+            {"name": "effective_instant", "path": "effective.ofType(instant)"},
+            {"name": "issued", "path": "issued"},
+            {"name": "lab_quantity_value", "path": "value.ofType(Quantity).value"},
+            {"name": "lab_quantity_unit", "path": "value.ofType(Quantity).code"},
+            {"name": "value_snomed_code", "path": f"{value_snomed_coding}.code"},
+            {"name": "value_snomed_system", "path": f"{value_snomed_coding}.system"},
+            {"name": "value_first_code", "path": f"{value_coding}.first().code"},
+            {"name": "value_first_system", "path": f"{value_coding}.first().system"},
+        ]
         if lab_fallback_code_system:
             logger.info(
                 f"Using {lab_fallback_code_system} as the lab code system if no LOINC is available"
             )
-            # only matches if the Observation.code doesn't contain a LOINC code
-            custom_coding = (
-                f"code.where({loinc_coding}.code.empty())"
-                + f".coding.where(system='{lab_fallback_code_system}').first()"
-            )
-            fhir_paths += [
-                ("lab_custom_code", f"{custom_coding}.code"),
-                ("lab_custom_system", f"{custom_coding}.system"),
+            columns += [
+                {"name": "custom_code", "path": f"{custom_coding}.code"},
+                {"name": "custom_system", "path": f"{custom_coding}.system"},
             ]
 
-        for chunk in chunked(patient_list, self.settings.fhir.chunk_size):
-            chunk_df = pd.DataFrame({"subject_list": [",".join(chunk)]})
+        labs = self.data.view(
+            "Observation",
+            select=[{"column": columns}],
+            where=[
+                {
+                    "path": "category.coding.where(system='http://terminology.hl7.org/CodeSystem/"
+                    + "observation-category' and code='laboratory').exists()"
+                }
+            ],
+        )
+        labs = self._of_patients(labs, "observation_patient_reference", patient_list)
 
-            lab_df_chunk = self.search.trade_rows_for_dataframe(
-                df=chunk_df,
-                resource_type="Observation",
-                request_params={
-                    "category": "http://terminology.hl7.org/CodeSystem/observation-category|laboratory",
-                    "_count": self.settings.fhir.page_count,
-                    "_elements": "subject,effective,code,value",
-                },
-                df_constraints={
-                    "subject": "subject_list",
-                },
-                with_ref=False,
-                fhir_paths=fhir_paths,
+        # prefer the SNOMED CT coding of the value, fall back to the first coding of any system
+        has_snomed = F.col("value_snomed_system").isNotNull()
+        # the fallback code is only used if the Observation.code doesn't contain a LOINC code
+        no_loinc = F.col("loinc_code").isNull()
+        labs = labs.select(
+            "observation_id",
+            "observation_patient_reference",
+            "loinc_code",
+            "loinc_display",
+            "lab_code_text",
+            F.coalesce(
+                "effective_datetime",
+                "effective_period_start",
+                _format_instant("effective_instant"),
+                _format_instant("issued"),
+            ).alias("lab_dateTime"),
+            "lab_quantity_value",
+            "lab_quantity_unit",
+            F.when(has_snomed, F.col("value_snomed_code"))
+            .otherwise(F.col("value_first_code"))
+            .alias("lab_codeableconcept_code"),
+            F.when(has_snomed, F.col("value_snomed_system"))
+            .otherwise(F.col("value_first_system"))
+            .alias("lab_codeableconcept_system"),
+            (F.when(no_loinc, F.col("custom_code")) if lab_fallback_code_system else F.lit(None))
+            .cast("string")
+            .alias("lab_custom_code"),
+            (F.when(no_loinc, F.col("custom_system")) if lab_fallback_code_system else F.lit(None))
+            .cast("string")
+            .alias("lab_custom_system"),
+        )
+
+        lab_df = _to_pandas(labs)
+
+        if len(lab_df) > 0:
+            lab_df["patient_mrn"] = lab_df["observation_patient_reference"].map(
+                _patient_mrn_lookup(patient_df)
             )
-
-            if len(lab_df_chunk) > 0:
-                all_labs.append(lab_df_chunk)
-
-        if all_labs:
-            lab_df = pd.concat(all_labs, ignore_index=True)
-
-            # columns are missing entirely if none of the Observations had a value for them
-            for column in [
-                "loinc_code",
-                "loinc_display",
-                "lab_custom_code",
-                "lab_custom_system",
-                "lab_code_text",
-                "lab_quantity_unit",
-                "lab_codeableconcept_code",
-                "lab_codeableconcept_system",
-            ]:
-                if column not in lab_df.columns:
-                    lab_df[column] = pd.NA
-
-            patient_mrn_lookup = (
-                patient_df[["condition_patient_reference", "patient_mrn"]]
-                .assign(patient_mrn=lambda x: _clean_patient_mrn_series(x["patient_mrn"]))
-                .sort_values("patient_mrn")
-                .drop_duplicates(subset=["condition_patient_reference"], keep="first")
-                .set_index("condition_patient_reference")["patient_mrn"]
-            )
-
-            lab_df["patient_mrn"] = lab_df["observation_patient_reference"].map(patient_mrn_lookup)
 
             lab_df.to_csv(os.path.join(self.output_dir, "aml_all_labs.csv"), index=False)
 
@@ -722,174 +713,184 @@ class AMLStudy:
         else:
             logger.info("Found no lab values to given patients.")
 
-    _MEDICATION_FHIR_PATHS = [
-        ("medication_id", "Medication.id"),
-        (
-            "medication_atc_code",
-            "code.coding"
-            + f".where(system = '{FHIR_CODE_SYSTEM_ATC_US}' or system = '{FHIR_CODE_SYSTEM_ATC}')"
-            + ".code",
-        ),
-        (
-            "medication_code_text",
-            "code.text",
-        ),
-        (
-            "medication_pzn_code",
-            "code.coding" + f".where(system = '{FHIR_CODE_SYSTEM_PZN}')" + ".code",
-        ),
-        (
-            "medication_pzn_display",
-            "code.coding" + f".where(system = '{FHIR_CODE_SYSTEM_PZN}')" + ".display",
-        ),
-        (
-            "medication_ops_code",
-            "code.coding" + f".where(system = '{FHIR_CODE_SYSTEM_OPS}')" + ".code",
-        ),
-        (
-            "medication_ops_version",
-            "code.coding" + f".where(system = '{FHIR_CODE_SYSTEM_OPS}')" + ".version",
-        ),
-        (
-            "medication_form_code",
-            "form.coding" + f".where(system = '{FHIR_CODE_SYSTEM_MEDICATION_EDQM}')" + ".code",
-        ),
-        (
-            "medication_form_display",
-            "form.coding" + f".where(system = '{FHIR_CODE_SYSTEM_MEDICATION_EDQM}')" + ".display",
-        ),
-        (
-            "medication_ingredient_text",
-            "Medication.ingredient.itemCodeableConcept.text | "
-            + "Medication.ingredient.itemReference.display",
-        ),
-        ("ingredient", "Medication.ingredient"),
+    _ATC_CODING = (
+        f"coding.where(system = '{FHIR_CODE_SYSTEM_ATC_US}' or system = '{FHIR_CODE_SYSTEM_ATC}')"
+    )
+
+    _MEDICATION_COLUMNS = [
+        {"name": "medication_id", "path": "getResourceKey()"},
+        {"name": "medication_atc_code", "path": f"code.{_ATC_CODING}.first().code"},
+        {"name": "medication_code_text", "path": "code.text"},
+        {
+            "name": "medication_pzn_code",
+            "path": f"code.coding.where(system = '{FHIR_CODE_SYSTEM_PZN}').first().code",
+        },
+        {
+            "name": "medication_pzn_display",
+            "path": f"code.coding.where(system = '{FHIR_CODE_SYSTEM_PZN}').first().display",
+        },
+        {
+            "name": "medication_ops_code",
+            "path": f"code.coding.where(system = '{FHIR_CODE_SYSTEM_OPS}').first().code",
+        },
+        {
+            "name": "medication_ops_version",
+            "path": f"code.coding.where(system = '{FHIR_CODE_SYSTEM_OPS}').first().version",
+        },
+        {
+            "name": "medication_form_code",
+            "path": "form.coding"
+            + f".where(system = '{FHIR_CODE_SYSTEM_MEDICATION_EDQM}').first().code",
+        },
+        {
+            "name": "medication_form_display",
+            "path": "form.coding"
+            + f".where(system = '{FHIR_CODE_SYSTEM_MEDICATION_EDQM}').first().display",
+        },
+        {
+            "name": "ingredient_texts",
+            "path": "ingredient.item.ofType(CodeableConcept).text",
+            "collection": True,
+        },
+        {
+            "name": "ingredient_displays",
+            "path": "ingredient.item.ofType(Reference).display",
+            "collection": True,
+        },
     ]
+
+    def _read_element_as_json(self, resource_type: str, element: str) -> SparkDataFrame:
+        """The resource id and one (complex) element of it as JSON, as encoded by Pathling."""
+        return self.data.read(resource_type).select("id", F.to_json(F.col(element)).alias(element))
 
     def _fetch_medication_resource(
         self,
         patient_df: pd.DataFrame,
         resource_type: str,
-        extra_fhir_paths: list[tuple],
+        dosage_element: str,
+        datetime_paths: list[str],
+        period_element: str | None = None,
     ) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
-        common_fhir_paths = [
-            ("type", f"{resource_type}.resourceType"),
-            ("id", f"{resource_type}.id"),
-            ("patient_reference", f"{resource_type}.subject.reference"),
-            ("status", f"{resource_type}.status"),
-            ("medication_reference", f"{resource_type}.medicationReference.reference"),
-            (
-                "medication_route_snomed_code",
-                f"{resource_type}.dosage.route.coding"
-                + f".where(system = '{FHIR_CODE_SYSTEM_SNOMED}')"
-                + ".code",
-            ),
-            (
-                "medication_route_snomed_display",
-                f"{resource_type}.dosage.route.coding"
-                + f".where(system = '{FHIR_CODE_SYSTEM_SNOMED}')"
-                + ".display",
-            ),
-            (
-                "medication_route_edqm_code",
-                f"{resource_type}.dosage.route.coding"
-                + f".where(system = '{FHIR_CODE_SYSTEM_MEDICATION_EDQM}')"
-                + ".code",
-            ),
-            (
-                "medication_route_edqm_display",
-                f"{resource_type}.dosage.route.coding"
-                + f".where(system = '{FHIR_CODE_SYSTEM_MEDICATION_EDQM}')"
-                + ".display",
-            ),
+        """The resource_type (MedicationRequest/-Statement/-Administration) resources of the
+        patients and the Medication resources they reference.
+
+        datetime is the first of datetime_paths that is set, or else the start of the
+        period_element. period_end is the end of the period_element.
+        """
+        if not self._has_resource_type(resource_type):
+            return None, None
+
+        def route_coding(system: str) -> str:
+            return f"{dosage_element}.route.coding.where(system = '{system}').first()"
+
+        columns = [
+            {"name": "id", "path": "id"},
+            {"name": "patient_reference", "path": "subject.reference"},
+            {"name": "status", "path": "status"},
+            {"name": "medication_reference", "path": "medication.ofType(Reference).reference"},
+            {
+                "name": "medication_route_snomed_code",
+                "path": f"{route_coding(FHIR_CODE_SYSTEM_SNOMED)}.code",
+            },
+            {
+                "name": "medication_route_snomed_display",
+                "path": f"{route_coding(FHIR_CODE_SYSTEM_SNOMED)}.display",
+            },
+            {
+                "name": "medication_route_edqm_code",
+                "path": f"{route_coding(FHIR_CODE_SYSTEM_MEDICATION_EDQM)}.code",
+            },
+            {
+                "name": "medication_route_edqm_display",
+                "path": f"{route_coding(FHIR_CODE_SYSTEM_MEDICATION_EDQM)}.display",
+            },
+            {
+                "name": "medication_codeableconcept_code",
+                "path": f"medication.ofType(CodeableConcept).{self._ATC_CODING}.first().code",
+            },
         ]
+        if resource_type == "MedicationRequest":
+            columns.append({"name": "intent", "path": "intent"})
+        columns += [
+            {"name": f"datetime_{i}", "path": path} for i, path in enumerate(datetime_paths)
+        ]
+        datetimes = [F.col(f"datetime_{i}") for i in range(len(datetime_paths))]
+        if period_element:
+            columns += [
+                {"name": "period_start", "path": f"{period_element}.start"},
+                {"name": "period_end", "path": f"{period_element}.end"},
+            ]
+            datetimes.append(F.col("period_start"))
 
-        fhir_paths = common_fhir_paths + extra_fhir_paths + self._MEDICATION_FHIR_PATHS
+        resources = self.data.view(resource_type, select=[{"column": columns}])
+        resources = resources.withColumn("datetime", F.coalesce(*datetimes))
+        if "intent" not in resources.columns:
+            resources = resources.withColumn("intent", F.lit(None).cast("string"))
+        if "period_end" not in resources.columns:
+            resources = resources.withColumn("period_end", F.lit(None).cast("string"))
+        resources = self._of_patients(
+            resources, "patient_reference", patient_df["condition_patient_reference"].dropna()
+        )
+        resources = resources.join(
+            self._read_element_as_json(resource_type, dosage_element).withColumnRenamed(
+                dosage_element, "dosage"
+            ),
+            on="id",
+            how="left",
+        ).withColumn("type", F.lit(resource_type))
 
-        request_params: dict = {
-            "_count": self.settings.fhir.page_count,
-            "_include": f"{resource_type}:medication",
-        }
+        resource_df = _to_pandas(resources)
+        if len(resource_df) == 0:
+            logger.info(f"Found no {resource_type}/Medication FHIR resources")
+            return None, None
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            resource_dir = Path(tmp_dir) / "resources"
-            medication_dir = Path(tmp_dir) / "medications"
-            resource_dir.mkdir()
-            medication_dir.mkdir()
+        resource_df["dosage"] = resource_df["dosage"].map(_encoded_element_to_json)
+        resource_df = resource_df[
+            [
+                "type",
+                "id",
+                "patient_reference",
+                "status",
+                "medication_reference",
+                "medication_route_snomed_code",
+                "medication_route_snomed_display",
+                "medication_route_edqm_code",
+                "medication_route_edqm_display",
+                "intent",
+                "datetime",
+                "period_end",
+                "dosage",
+                "medication_codeableconcept_code",
+            ]
+        ].drop_duplicates(subset=["type", "id"])
 
-            chunk_counter = 0
-            indices = list(range(len(patient_df)))
-            for chunk_indices in chunked(indices, self.settings.fhir.chunk_size):
-                chunk_df = patient_df.iloc[list(chunk_indices)]
-                result = self.search.trade_rows_for_dataframe(
-                    df=chunk_df,
-                    resource_type=resource_type,
-                    request_params=request_params,
-                    df_constraints={"subject": "condition_patient_reference"},
-                    with_ref=False,
-                    fhir_paths=fhir_paths,
-                )
-                if resource_type in result:
-                    resource_chunk = result[resource_type]
-                    resource_chunk = resource_chunk.drop_duplicates(subset=["type", "id"])
-
-                    # Convert object columns (e.g. nested dosage) to JSON strings
-                    # so they can be serialized to Parquet
-                    for col in resource_chunk.columns:
-                        if resource_chunk[col].dtype == "object":
-                            resource_chunk[col] = resource_chunk[col].apply(
-                                lambda v: (
-                                    json.dumps(
-                                        v,
-                                        default=lambda o: (
-                                            float(o) if isinstance(o, Decimal) else str(o)
-                                        ),
-                                    )
-                                    if isinstance(v, (dict, list))
-                                    else v
-                                )
-                            )
-                    resource_chunk.to_parquet(
-                        resource_dir / f"chunk_{chunk_counter}.parquet", index=False
+        # the referenced Medication resources (_include=<resource_type>:medication)
+        medication_df = None
+        if self._has_resource_type("Medication"):
+            medication_refs = list(resource_df["medication_reference"].dropna().unique())
+            medications = self.data.view(
+                "Medication",
+                select=[{"column": [{"name": "id", "path": "id"}, *self._MEDICATION_COLUMNS]}],
+            )
+            medications = self._of_patients(medications, "medication_id", medication_refs)
+            medications = medications.join(
+                self._read_element_as_json("Medication", "ingredient"), on="id", how="left"
+            ).drop("id")
+            medication_df = _to_pandas(medications).drop_duplicates(subset=["medication_id"])
+            medication_df["ingredient"] = medication_df["ingredient"].map(_encoded_element_to_json)
+            # the text or display of all ingredients
+            medication_df["medication_ingredient_text"] = medication_df.apply(
+                lambda row: (
+                    ", ".join(
+                        [*_as_list(row["ingredient_texts"]), *_as_list(row["ingredient_displays"])]
                     )
-
-                    # De-duplicate Medication resources per chunk to reduce memory and I/O
-                    med_chunk = result["Medication"].drop_duplicates(subset=["medication_id"])
-                    for col in med_chunk.columns:
-                        if med_chunk[col].dtype == "object":
-                            med_chunk[col] = med_chunk[col].apply(
-                                lambda v: (
-                                    json.dumps(
-                                        v,
-                                        default=lambda o: (
-                                            float(o) if isinstance(o, Decimal) else str(o)
-                                        ),
-                                    )
-                                    if isinstance(v, (dict, list))
-                                    else v
-                                )
-                            )
-                    med_chunk.to_parquet(
-                        medication_dir / f"chunk_{chunk_counter}.parquet", index=False
-                    )
-                    chunk_counter += 1
-
-            if chunk_counter == 0:
-                logger.info(f"Found no {resource_type}/Medication FHIR resources")
-                return None, None
-
-            resource_df = pd.read_parquet(resource_dir)
-            # Final deduplication across all chunks
-            resource_df = resource_df.drop_duplicates(subset=["type", "id"])
-
-            medication_df = pd.read_parquet(medication_dir)
-            # Final deduplication across all chunks
-            medication_df = medication_df.drop_duplicates(subset=["medication_id"])
-
-        resource_df = resource_df.drop_duplicates(subset=["type", "id"])
-
-        # add the "Medication" prefix to the id so they match the medication_reference column
-        medication_df["medication_id"] = "Medication/" + medication_df["medication_id"].astype(str)
+                    or None
+                ),
+                axis=1,
+            )
+            medication_df = medication_df.drop(columns=["ingredient_texts", "ingredient_displays"])
+            ingredient = medication_df.pop("ingredient")
+            medication_df["ingredient"] = ingredient
 
         mrn_per_ref = patient_df.groupby("condition_patient_reference")["patient_mrn"].nunique()
         conflicting = mrn_per_ref[mrn_per_ref > 1]
@@ -900,14 +901,9 @@ class AMLStudy:
                 len(conflicting),
                 conflicting.index.tolist(),
             )
-        patient_mrn_lookup = (
-            patient_df[["condition_patient_reference", "patient_mrn"]]
-            .assign(patient_mrn=lambda x: _clean_patient_mrn_series(x["patient_mrn"]))
-            .sort_values("patient_mrn")
-            .drop_duplicates(subset=["condition_patient_reference"], keep="first")
-            .set_index("condition_patient_reference")["patient_mrn"]
+        resource_df["patient_mrn"] = resource_df["patient_reference"].map(
+            _patient_mrn_lookup(patient_df)
         )
-        resource_df["patient_mrn"] = resource_df["patient_reference"].map(patient_mrn_lookup)
 
         logger.info(f"all_{resource_type}_df size: {len(resource_df)}. {resource_df.dtypes}")
         return resource_df, medication_df
@@ -932,65 +928,27 @@ class AMLStudy:
         med_req_df, med_df_1 = self._fetch_medication_resource(
             patient_df=patient_df,
             resource_type="MedicationRequest",
-            extra_fhir_paths=[
-                ("intent", "MedicationRequest.intent"),
-                (
-                    "datetime",
-                    "MedicationRequest.dosageInstruction.timing.event.first() "
-                    + "| MedicationRequest.authoredOn",
-                ),
-                ("dosage", "MedicationRequest.dosageInstruction"),
-                (
-                    "medication_codeableconcept_code",
-                    "MedicationRequest.medicationCodeableConcept.coding."
-                    + f".where(system = '{FHIR_CODE_SYSTEM_ATC_US}' or system = '{FHIR_CODE_SYSTEM_ATC}')"
-                    + ".code",
-                ),
-            ],
+            dosage_element="dosageInstruction",
+            datetime_paths=["dosageInstruction.timing.event.first()", "authoredOn"],
         )
 
         logger.info("Fetching MedicationStatement")
         med_statement_df, med_df_2 = self._fetch_medication_resource(
             patient_df=patient_df,
             resource_type="MedicationStatement",
-            extra_fhir_paths=[
-                (
-                    "datetime",
-                    "MedicationStatement.effectiveDateTime "
-                    + "| MedicationStatement.effectivePeriod.start",
-                ),
-                ("period_end", "MedicationStatement.effectivePeriod.end"),
-                ("dosage", "MedicationStatement.dosage"),
-                (
-                    "medication_codeableconcept_code",
-                    "MedicationStatement.medicationCodeableConcept.coding."
-                    + f".where(system = '{FHIR_CODE_SYSTEM_ATC_US}' or system = '{FHIR_CODE_SYSTEM_ATC}')"
-                    + ".code",
-                ),
-            ],
+            dosage_element="dosage",
+            datetime_paths=["effective.ofType(dateTime)"],
+            period_element="effective.ofType(Period)",
         )
 
         logger.info("Fetching MedicationAdministration")
         med_administration_df, med_df_3 = self._fetch_medication_resource(
             patient_df=patient_df,
             resource_type="MedicationAdministration",
-            extra_fhir_paths=[
-                (
-                    "datetime",
-                    "MedicationAdministration.effectiveDateTime "
-                    + "| MedicationAdministration.effectivePeriod.start",
-                ),
-                ("period_end", "MedicationAdministration.effectivePeriod.end"),
-                ("dosage", "MedicationAdministration.dosage"),
-                (
-                    "medication_codeableconcept_code",
-                    "MedicationAdministration.medicationCodeableConcept.coding."
-                    + f".where(system = '{FHIR_CODE_SYSTEM_ATC_US}' or system = '{FHIR_CODE_SYSTEM_ATC}')"
-                    + ".code",
-                ),
-            ],
+            dosage_element="dosage",
+            datetime_paths=["effective.ofType(dateTime)"],
+            period_element="effective.ofType(Period)",
         )
-
         if med_req_df is None and med_statement_df is None and med_administration_df is None:
             logger.info("Found no medication data to given patients")
             return
@@ -1085,83 +1043,54 @@ class AMLStudy:
             os.path.join(self.output_dir, "aml_all_patients.csv"), dtype={"patient_mrn": "string"}
         )
 
-        all_procedures = []
+        ops_coding = f"code.coding.where(system = '{FHIR_CODE_SYSTEM_OPS}').first()"
+        procedures = self.data.view(
+            "Procedure",
+            select=[
+                {
+                    "column": [
+                        {"name": "procedure_id", "path": "id"},
+                        {"name": "procedure_patient_reference", "path": "subject.reference"},
+                        {"name": "procedure_ops_code", "path": f"{ops_coding}.code"},
+                        {"name": "procedure_ops_version", "path": f"{ops_coding}.version"},
+                        {"name": "performed_datetime", "path": "performed.ofType(dateTime)"},
+                        {"name": "performed_start", "path": "performed.ofType(Period).start"},
+                        {"name": "procedure_status", "path": "status"},
+                    ]
+                }
+            ],
+        )
+        procedures = self._of_patients(procedures, "procedure_patient_reference", patient_list)
+        procedures = procedures.select(
+            "procedure_id",
+            "procedure_patient_reference",
+            "procedure_ops_code",
+            "procedure_ops_version",
+            F.coalesce("performed_datetime", "performed_start").alias("timestamp"),
+            "procedure_status",
+        )
+        procedure_df = _to_pandas(procedures)
 
-        for chunk in chunked(patient_list, self.settings.fhir.chunk_size):
-            chunk_df = pd.DataFrame({"subject_list": [",".join(chunk)]})
+        logger.info("Loading OPS mappings")
+        ops_mapping = self.load_ops_codes(HERE / "ops2026syst_kodes.txt")
+        procedure_df["procedure_ops_display"] = procedure_df["procedure_ops_code"].map(ops_mapping)
 
-            procedure_df_chunk = self.search.trade_rows_for_dataframe(
-                df=chunk_df,
-                resource_type="Procedure",
-                request_params={
-                    "_count": self.settings.fhir.page_count,
-                    "_elements": "subject,performed,code,status",
-                },
-                df_constraints={
-                    "subject": "subject_list",
-                },
-                with_ref=False,
-                fhir_paths=[
-                    ("procedure_id", "id"),
-                    ("procedure_patient_reference", "subject.reference"),
-                    (
-                        "procedure_ops_code",
-                        "code.coding" + f".where(system = '{FHIR_CODE_SYSTEM_OPS}')" + ".code",
-                    ),
-                    (
-                        "procedure_ops_version",
-                        "code.coding" + f".where(system = '{FHIR_CODE_SYSTEM_OPS}')" + ".version",
-                    ),
-                    ("timestamp", "performedDateTime | performedPeriod.start"),
-                    ("procedure_status", "status"),
-                ],
-            )
+        # Export unmapped OPS codes (distinct by version + code)
+        unmapped_ops = (
+            procedure_df[
+                procedure_df["procedure_ops_display"].isna()
+                & procedure_df["procedure_ops_code"].notna()
+            ][["procedure_ops_version", "procedure_ops_code"]]
+            .drop_duplicates()
+            .sort_values(["procedure_ops_version", "procedure_ops_code"])
+        )
 
-            all_procedures.append(procedure_df_chunk)
-
-        procedure_df = pd.concat(all_procedures, ignore_index=True)
-
-        if "procedure_ops_version" not in procedure_df.columns:
-            procedure_df["procedure_ops_version"] = None
-        else:
-            procedure_df["procedure_ops_version"] = procedure_df["procedure_ops_version"].apply(
-                lambda x: json.dumps(x, sort_keys=True) if isinstance(x, dict) else x
-            )
-
-        if "procedure_ops_code" in procedure_df.columns:
-            procedure_df["procedure_ops_code"] = procedure_df["procedure_ops_code"].apply(
-                lambda x: json.dumps(x, sort_keys=True) if isinstance(x, dict) else x
-            )
-            logger.info("Loading OPS mappings")
-            ops_mapping = self.load_ops_codes(HERE / "ops2026syst_kodes.txt")
-            procedure_df["procedure_ops_display"] = procedure_df["procedure_ops_code"].map(
-                ops_mapping
-            )
-
-            # Export unmapped OPS codes (distinct by version + code)
-            unmapped_ops = (
-                procedure_df[
-                    procedure_df["procedure_ops_display"].isna()
-                    & procedure_df["procedure_ops_code"].notna()
-                ][["procedure_ops_version", "procedure_ops_code"]]
-                .drop_duplicates()
-                .sort_values(["procedure_ops_version", "procedure_ops_code"])
-            )
-
-            unmapped_ops.to_csv(
-                os.path.join(self.output_dir, "aml_unmapped_procedure_ops_codes.csv"), index=False
-            )
-
-        patient_mrn_lookup = (
-            patient_df[["condition_patient_reference", "patient_mrn"]]
-            .assign(patient_mrn=lambda x: _clean_patient_mrn_series(x["patient_mrn"]))
-            .sort_values("patient_mrn")
-            .drop_duplicates(subset=["condition_patient_reference"], keep="first")
-            .set_index("condition_patient_reference")["patient_mrn"]
+        unmapped_ops.to_csv(
+            os.path.join(self.output_dir, "aml_unmapped_procedure_ops_codes.csv"), index=False
         )
 
         procedure_df["patient_mrn"] = procedure_df["procedure_patient_reference"].map(
-            patient_mrn_lookup
+            _patient_mrn_lookup(patient_df)
         )
 
         procedure_df.to_csv(os.path.join(self.output_dir, "aml_all_procedures.csv"), index=False)
@@ -1701,21 +1630,11 @@ class AMLStudy:
                             "path": "usedCode.first().text",
                             "name": "procedure_used_code_text",
                         },
-                    ],
-                },
-                {
-                    # Pathling 9.3.1 hits a Spark internal assertion
-                    # ("length of provided names doesn't match the length of
-                    # output attributes") when both .start and .end are
-                    # selected directly from the same performed.ofType(Period)
-                    # expression in one column group. Extracting them via
-                    # forEachOrNull evaluates the shared subexpression once
-                    # and avoids the bug (OrNull keeps procedures that have no
-                    # performedPeriod instead of dropping them).
-                    "forEachOrNull": "performed.ofType(Period)",
-                    "column": [
-                        {"path": "start", "name": "performed_period_start"},
-                        {"path": "end", "name": "performed_period_end"},
+                        {
+                            "path": "performed.ofType(Period).start",
+                            "name": "performed_period_start",
+                        },
+                        {"path": "performed.ofType(Period).end", "name": "performed_period_end"},
                     ],
                 },
             ],
