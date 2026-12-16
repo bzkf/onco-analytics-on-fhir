@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.48.0](https://github.com/bzkf/onco-analytics-on-fhir/compare/v2.47.0...v2.48.0) (2026-12-16)
+
+
+### Features
+
+* extract vitalstatus for death and follow-up info from the fhir server ([#646](https://github.com/bzkf/onco-analytics-on-fhir/issues/646)) ([ca60c8f](https://github.com/bzkf/onco-analytics-on-fhir/commit/ca60c8f519c6988e7b946b09c058253578280b29))
+
+
+### Bug Fixes
+
+* lab performance improvements for large exports ([#645](https://github.com/bzkf/onco-analytics-on-fhir/issues/645)) ([869bac9](https://github.com/bzkf/onco-analytics-on-fhir/commit/869bac9614ad7f9952959b51b3935e5bc2315829))
+
 ## [2.47.0](https://github.com/bzkf/onco-analytics-on-fhir/compare/v2.46.0...v2.47.0) (2026-12-09)
 
 
