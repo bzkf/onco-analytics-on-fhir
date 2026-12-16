@@ -44,6 +44,32 @@ _LAB_CODE_COLUMN_DTYPES = {
     "lab_codeableconcept_code": "string",
 }
 
+_LAB_CSV_CHUNK_SIZE = 500_000
+
+_LAB_COLUMNS = [
+    "observation_id",
+    "observation_patient_reference",
+    "loinc_code",
+    "loinc_display",
+    "lab_custom_code",
+    "lab_custom_system",
+    "lab_code_text",
+    "lab_dateTime",
+    "lab_quantity_value",
+    "lab_quantity_unit",
+    "lab_codeableconcept_code",
+    "lab_codeableconcept_system",
+    "patient_mrn",
+]
+
+
+def _format_timestamps(series: pd.Series) -> pd.Series:
+    # when writing a CSV in chunks, pandas would format a chunk whose timestamps are all at
+    # midnight as dates only ("2024-01-01" instead of "2024-01-01 00:00:00"), so the column
+    # would end up with mixed formats. Formatting each value explicitly keeps them consistent.
+    return series.map(lambda value: pd.NA if pd.isna(value) else str(value))
+
+
 FHIR_CODE_SYSTEM_TOD_TUMORBEDINGT = (
     "https://www.medizininformatik-initiative.de/fhir/ext/modul-onko/CodeSystem/mii-cs-onko-tod"
 )
@@ -219,6 +245,16 @@ def _clean_patient_mrn_series(series: pd.Series) -> pd.Series:
     return series.apply(_clean_patient_mrn).astype("string")
 
 
+def _is_deceased(df: pd.DataFrame) -> pd.Series:
+    # deceased_boolean is missing for most patients: treat that as False, not as unknown.
+    # A plain `deceased_boolean | deceased_dateTime.notna()` evaluates to False when
+    # deceased_boolean is missing, even if a deceased_dateTime is set.
+    return (
+        df["deceased_boolean"].astype("boolean").fillna(False).astype(bool)
+        | df["deceased_dateTime"].notna()
+    )
+
+
 class AMLStudy:
     def __init__(self, settings: Settings, data: DataSource):
         self.settings = settings
@@ -370,9 +406,7 @@ class AMLStudy:
             merged_df["deceased_dateTime"], format="ISO8601", errors="raise"
         )
 
-        merged_df["deceased"] = (
-            merged_df["deceased_boolean"] | merged_df["deceased_dateTime"].notna()
-        )
+        merged_df["deceased"] = _is_deceased(merged_df)
 
         existing_mrns = set(merged_df["patient_mrn"].dropna().unique())
 
@@ -409,9 +443,7 @@ class AMLStudy:
             merged_df.loc[death_mask, "deceased_dateTime"] = merged_df.loc[
                 death_mask, "death_dateTime"
             ]
-            merged_df["deceased"] = (
-                merged_df["deceased_boolean"] | merged_df["deceased_dateTime"].notna()
-            )
+            merged_df["deceased"] = _is_deceased(merged_df)
             merged_df = merged_df.drop(columns=["death_dateTime"])
 
         obds_vitalstatus_path = os.path.join(self.output_dir, "df_obds_vitalstatus.csv")
@@ -445,9 +477,7 @@ class AMLStudy:
                 merged_df.loc[death_mask, "deceased_dateTime"] = merged_df.loc[
                     death_mask, "vs_death_dateTime"
                 ]
-                merged_df["deceased"] = (
-                    merged_df["deceased_boolean"] | merged_df["deceased_dateTime"].notna()
-                )
+                merged_df["deceased"] = _is_deceased(merged_df)
                 merged_df = merged_df.drop(columns=["vs_death_dateTime"])
 
             # coerce timestamp due to:
@@ -623,7 +653,22 @@ class AMLStudy:
         patient_df = pd.read_csv(
             os.path.join(self.output_dir, "aml_all_patients.csv"), dtype={"patient_mrn": "string"}
         )
-        all_labs = []
+
+        patient_mrn_lookup = (
+            patient_df[["condition_patient_reference", "patient_mrn"]]
+            .assign(patient_mrn=lambda x: _clean_patient_mrn_series(x["patient_mrn"]))
+            .sort_values("patient_mrn")
+            .drop_duplicates(subset=["condition_patient_reference"], keep="first")
+            .set_index("condition_patient_reference")["patient_mrn"]
+        )
+
+        labs_path = os.path.join(self.output_dir, "aml_all_labs.csv")
+        # chunks are appended to the file, so don't append to the output of a previous run
+        if os.path.exists(labs_path):
+            os.remove(labs_path)
+
+        num_labs = 0
+        lab_patient_references = set()
 
         loinc_coding = f"coding.where(system='{FHIR_SYSTEM_LOINC}')"
 
@@ -641,9 +686,12 @@ class AMLStudy:
             ("loinc_code", f"code.{loinc_coding}.code"),
             ("loinc_display", f"code.{loinc_coding}.display"),
             ("lab_code_text", "code.text"),
+            # the first available of these: the union alone returns a list if both
+            # effective[x] and issued are set
             (
                 "lab_dateTime",
-                "effectiveDateTime[0] | effectivePeriod.start | effectiveInstant | issued",
+                "(effectiveDateTime[0] | effectivePeriod.start | effectiveInstant | issued)"
+                + ".first()",
             ),
             ("lab_quantity_value", "valueQuantity.value"),
             ("lab_quantity_unit", "valueQuantity.code"),
@@ -675,7 +723,7 @@ class AMLStudy:
                 request_params={
                     "category": "http://terminology.hl7.org/CodeSystem/observation-category|laboratory",
                     "_count": self.settings.fhir.page_count,
-                    "_elements": "subject,effective,code,value",
+                    "_elements": "subject,effective,code,value,issued",
                 },
                 df_constraints={
                     "subject": "subject_list",
@@ -684,41 +732,28 @@ class AMLStudy:
                 fhir_paths=fhir_paths,
             )
 
-            if len(lab_df_chunk) > 0:
-                all_labs.append(lab_df_chunk)
-
-        if all_labs:
-            lab_df = pd.concat(all_labs, ignore_index=True)
+            if len(lab_df_chunk) == 0:
+                continue
 
             # columns are missing entirely if none of the Observations had a value for them
-            for column in [
-                "loinc_code",
-                "loinc_display",
-                "lab_custom_code",
-                "lab_custom_system",
-                "lab_code_text",
-                "lab_quantity_unit",
-                "lab_codeableconcept_code",
-                "lab_codeableconcept_system",
-            ]:
-                if column not in lab_df.columns:
-                    lab_df[column] = pd.NA
-
-            patient_mrn_lookup = (
-                patient_df[["condition_patient_reference", "patient_mrn"]]
-                .assign(patient_mrn=lambda x: _clean_patient_mrn_series(x["patient_mrn"]))
-                .sort_values("patient_mrn")
-                .drop_duplicates(subset=["condition_patient_reference"], keep="first")
-                .set_index("condition_patient_reference")["patient_mrn"]
+            lab_df_chunk = lab_df_chunk.reindex(columns=_LAB_COLUMNS)
+            lab_df_chunk["patient_mrn"] = lab_df_chunk["observation_patient_reference"].map(
+                patient_mrn_lookup
             )
 
-            lab_df["patient_mrn"] = lab_df["observation_patient_reference"].map(patient_mrn_lookup)
+            lab_df_chunk.to_csv(labs_path, mode="a", header=num_labs == 0, index=False)
 
-            lab_df.to_csv(os.path.join(self.output_dir, "aml_all_labs.csv"), index=False)
+            num_labs += len(lab_df_chunk)
+            lab_patient_references.update(
+                lab_df_chunk["observation_patient_reference"].dropna().unique()
+            )
+            logger.info(f"Wrote {len(lab_df_chunk)} lab values, {num_labs} in total")
 
-            logger.info(f"all_labs_df size: {lab_df.count()}. {lab_df.dtypes}")
-
-            self.post_process_lab_values(lab_df)
+        if num_labs > 0:
+            logger.info(
+                f"Found {num_labs} lab values for {len(lab_patient_references)} patients. "
+                + f"Written to {labs_path}"
+            )
         else:
             logger.info("Found no lab values to given patients.")
 
@@ -936,8 +971,9 @@ class AMLStudy:
                 ("intent", "MedicationRequest.intent"),
                 (
                     "datetime",
-                    "MedicationRequest.dosageInstruction.timing.event.first() "
-                    + "| MedicationRequest.authoredOn",
+                    # the first timing event, otherwise when the request was authored
+                    "(MedicationRequest.dosageInstruction.timing.event.first() "
+                    + "| MedicationRequest.authoredOn).first()",
                 ),
                 ("dosage", "MedicationRequest.dosageInstruction"),
                 (
@@ -1176,17 +1212,20 @@ class AMLStudy:
                 encoding="latin1",
                 engine="python",
                 quotechar='"',
+                dtype={self.settings.aml.csv_patient_column: "string"},
             )[self.settings.aml.csv_patient_column]
+            .pipe(_clean_patient_mrn_series)
+            .str.strip()
             .dropna()
             .drop_duplicates()
         )
         patient_df = pd.read_csv(
             os.path.join(self.output_dir, "aml_all_patients.csv"), dtype={"patient_mrn": "string"}
         )
-        patient_ids = patient_df["patient_mrn"].dropna().astype(str).str.strip()
-        filtered_ids = zenzy_patient_ids[zenzy_patient_ids.isin(patient_ids)]
+        patient_mrns = _clean_patient_mrn_series(patient_df["patient_mrn"]).str.strip()
+        filtered_ids = zenzy_patient_ids[zenzy_patient_ids.isin(patient_mrns.dropna())]
         filtered_refs = (
-            patient_df[patient_df["patient_mrn"].isin(filtered_ids)]["condition_patient_reference"]
+            patient_df[patient_mrns.isin(filtered_ids)]["condition_patient_reference"]
             .dropna()
             .drop_duplicates()
         )
@@ -1195,48 +1234,41 @@ class AMLStudy:
         logger.info("Matched with AML cohort patient count: {}", len(filtered_ids))
 
         if len(filtered_ids) > 0:
-            lab_df = pd.read_csv(
+            matched_labs_path = os.path.join(self.output_dir, "aml_matched_zenzy_labs.csv")
+            num_matched_labs = 0
+            matched_patient_references = set()
+            with pd.read_csv(
                 os.path.join(self.output_dir, "aml_all_labs.csv"),
                 sep=",",
                 dtype={"lab_quantity_value": "float", **_LAB_CODE_COLUMN_DTYPES},
                 parse_dates=["lab_dateTime"],
-            )
-            matched_lab_df = lab_df[lab_df["observation_patient_reference"].isin(filtered_refs)]
-            matched_lab_df.to_csv(
-                os.path.join(self.output_dir, "aml_matched_zenzy_labs.csv"), index=False
-            )
-            logger.info("matched_zenzy_labs_df size: {}", matched_lab_df.count())
-            logger.info(
-                "Found labs for {} patients",
-                len(pd.unique(matched_lab_df["observation_patient_reference"])),
-            )
+                chunksize=_LAB_CSV_CHUNK_SIZE,
+            ) as lab_df_chunks:
+                for i, lab_df in enumerate(lab_df_chunks):
+                    matched_lab_df = lab_df[
+                        lab_df["observation_patient_reference"].isin(filtered_refs)
+                    ]
+                    matched_lab_df = matched_lab_df.assign(
+                        lab_dateTime=_format_timestamps(matched_lab_df["lab_dateTime"])
+                    )
+                    # always writes the first chunk, so the file has a header even if
+                    # no lab values match
+                    if i == 0 or len(matched_lab_df) > 0:
+                        matched_lab_df.to_csv(
+                            matched_labs_path,
+                            mode="w" if i == 0 else "a",
+                            header=i == 0,
+                            index=False,
+                        )
+                    num_matched_labs += len(matched_lab_df)
+                    matched_patient_references.update(
+                        matched_lab_df["observation_patient_reference"].dropna().unique()
+                    )
+
+            logger.info("matched_zenzy_labs_df size: {}", num_matched_labs)
+            logger.info("Found labs for {} patients", len(matched_patient_references))
         else:
             logger.info("Found no match between Zenzy input data and AML patients.")
-
-    def post_process_lab_values(self, lab_df):
-
-        processed = (
-            lab_df.astype(str)
-            .groupby(
-                [
-                    "loinc_code",
-                    "loinc_display",
-                    "lab_custom_system",
-                    "lab_custom_code",
-                    "lab_quantity_unit",
-                    "lab_codeableconcept_system",
-                    "lab_codeableconcept_code",
-                ],
-                # most rows only have a subset of these columns set, e.g. either a LOINC or
-                # a custom code, either a quantity or a coded value
-                dropna=False,
-            )
-            .size()
-            .reset_index(name="num_labs")
-            .sort_values(by="num_labs", ascending=False)
-        )
-
-        processed.to_csv(os.path.join(self.output_dir, "aml_labs_counts.csv"), index=False)
 
     def extract_from_obds(self):
         # 1. get all conditions with the AML icd codes
@@ -2462,6 +2494,7 @@ class AMLStudy:
         columns_to_hash = [
             "observation_id",
             "observation_patient_reference",
+            "observation_condition_reference",
             "patient_mrn",
             "patient_id",
         ]
@@ -2657,30 +2690,34 @@ class AMLStudy:
             sap_medikation.to_csv(de_identified_dir / "aml_sap_medication.csv", index=False)
 
         # Lab data
-        # simply copy the summary counts
-        lab_counts_path = os.path.join(self.output_dir, "aml_labs_counts.csv")
-        shutil.copy2(lab_counts_path, de_identified_dir / "aml_labs_counts.csv")
+        columns_to_hash = ["observation_id", "observation_patient_reference", "patient_mrn"]
+        columns_to_shift = ["lab_dateTime"]
 
-        # de-identify the other lab data
-        lab_data = pd.read_csv(
+        with pd.read_csv(
             os.path.join(self.output_dir, "aml_all_labs.csv"),
             sep=",",
             dtype={"patient_mrn": "string", **_LAB_CODE_COLUMN_DTYPES},
-        )
-        lab_data["lab_dateTime"] = pd.to_datetime(
-            lab_data["lab_dateTime"], errors="coerce", format="ISO8601"
-        )
+            chunksize=_LAB_CSV_CHUNK_SIZE,
+        ) as lab_data_chunks:
+            for i, lab_data in enumerate(lab_data_chunks):
+                lab_data["lab_dateTime"] = pd.to_datetime(
+                    lab_data["lab_dateTime"], errors="coerce", format="ISO8601"
+                )
 
-        columns_to_hash = ["observation_id", "observation_patient_reference", "patient_mrn"]
+                for column in columns_to_hash:
+                    lab_data[column] = lab_data[column].apply(crypto_hash_nullable)
 
-        for column in columns_to_hash:
-            lab_data[column] = lab_data[column].apply(crypto_hash_nullable)
+                for column in columns_to_shift:
+                    lab_data[column] = _format_timestamps(
+                        lab_data[column] + pd.to_timedelta(DAY_SHIFT, unit="D")
+                    )
 
-        columns_to_shift = ["lab_dateTime"]
-        for column in columns_to_shift:
-            lab_data[column] = lab_data[column] + pd.to_timedelta(DAY_SHIFT, unit="D")
-
-        lab_data.to_csv(de_identified_dir / "aml_all_labs.csv", index=False)
+                lab_data.to_csv(
+                    de_identified_dir / "aml_all_labs.csv",
+                    mode="w" if i == 0 else "a",
+                    header=i == 0,
+                    index=False,
+                )
 
         write_export_metadata(de_identified_dir, self.settings, export_time)
 

@@ -288,7 +288,9 @@ def add_is_deceased(df):
     return df.withColumn(
         "is_deceased",
         when(
-            (col("deceased_boolean") is True)
+            # `col(...) is True` would be a Python identity check that is always False,
+            # eqNullSafe also keeps a missing deceased_boolean from making the condition null
+            col("deceased_boolean").eqNullSafe(True)
             | col("deceased_datetime").isNotNull()
             | col("date_death").isNotNull()
             | col("death_cause_icd10").isNotNull()
