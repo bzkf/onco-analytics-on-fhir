@@ -1,3 +1,4 @@
+import os
 from typing import Literal
 
 import mlflow
@@ -19,6 +20,9 @@ RETRY_TEMPERATURES = [0.0, 0.1, 0.1, 0.1]
 # extract-genetics --num-ctx/--num-predict for models with different context limits.
 DEFAULT_NUM_CTX = 32000
 DEFAULT_NUM_PREDICT = 16000
+
+# Ollama ignores the API key, but the openai client requires a non-empty one.
+DEFAULT_API_KEY = "ollama"
 
 DEFAULT_PROMPT_URI = f"prompts:/{PROMPT_NAME}@latest"
 
@@ -63,6 +67,13 @@ def _is_empty_result(result: ExtractionResult) -> bool:
     return not result.genes and not result.karyotypes and not result.eln_risk
 
 
+def _get_api_key() -> str:
+    # Read from the environment here rather than passed through extract_genes(), since
+    # @mlflow.trace records that function's arguments and would store the key in the trace.
+    # `or` also covers a variable that is set but empty, as docker compose does by default.
+    return os.environ.get("OPENAI_API_KEY") or DEFAULT_API_KEY
+
+
 def _call_llm(
     letter: LetterDocument,
     *,
@@ -76,7 +87,7 @@ def _call_llm(
 ) -> ExtractionResult:
     # Ollama exposes an OpenAI-compatible API; going through the openai client (rather
     # than the native ollama client) lets mlflow.openai.autolog() trace these calls.
-    client = OpenAI(base_url=f"{host}/v1", api_key="ollama")
+    client = OpenAI(base_url=f"{host}/v1", api_key=_get_api_key())
     response = client.chat.completions.create(
         model=model,
         messages=[
