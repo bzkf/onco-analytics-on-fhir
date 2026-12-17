@@ -164,6 +164,12 @@ Options:
 - `--mlflow-tracking-uri` — MLflow tracking URI (default: local `sqlite:///mlflow.db`)
 - `--mlflow-experiment` — MLflow experiment name (default: `extract-genetics`)
 
+If the server behind `--host` requires an API key (e.g. an authenticating proxy or another
+OpenAI-compatible server), set it via the `OPENAI_API_KEY` environment variable. It is sent
+as a bearer token to `--host`. Ollama itself doesn't need one, so it can be left unset. There
+is deliberately no command-line option, to keep the key out of process listings. With Docker
+Compose, set `AML_LLM_EXTRACTION_API_KEY` instead.
+
 A model with a smaller native context window than the `--num-ctx` default may fail or
 silently truncate its output — check the model's context limit and lower `--num-ctx` (and
 `--num-predict` if needed) to fit.

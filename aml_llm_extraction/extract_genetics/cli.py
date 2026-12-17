@@ -16,6 +16,10 @@ def build_parser() -> argparse.ArgumentParser:
             "Extract gene mutation findings from AML discharge letters using a "
             "locally hosted LLM (via Ollama)."
         ),
+        epilog=(
+            "The API key for --host is read from the OPENAI_API_KEY environment variable. "
+            "Ollama itself doesn't need one."
+        ),
     )
     parser.add_argument(
         "--input-dir",
