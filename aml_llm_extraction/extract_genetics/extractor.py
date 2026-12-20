@@ -131,7 +131,7 @@ def process_folder(
     output_dir: Path,
     *,
     model: str,
-    host: str,
+    base_url: str,
     overwrite: bool = False,
     num_ctx: int = DEFAULT_NUM_CTX,
     num_predict: int = DEFAULT_NUM_PREDICT,
@@ -184,7 +184,7 @@ def process_folder(
                     result = extract_genes(
                         letter,
                         model=model,
-                        host=host,
+                        base_url=base_url,
                         num_ctx=num_ctx,
                         num_predict=num_predict,
                         reasoning_effort=reasoning_effort,

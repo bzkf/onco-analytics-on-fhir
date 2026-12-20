@@ -5,7 +5,7 @@ import mlflow
 from loguru import logger
 
 from .extractor import process_folder
-from .llm import DEFAULT_NUM_CTX, DEFAULT_NUM_PREDICT, REASONING_EFFORTS
+from .llm import DEFAULT_NUM_CTX, DEFAULT_NUM_PREDICT, DEFAULT_OPENAI_ENDPOINT, REASONING_EFFORTS
 from .prompts import ensure_system_prompt_registered, read_system_prompt_file
 
 
@@ -13,11 +13,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="extract-genetics",
         description=(
-            "Extract gene mutation findings from AML discharge letters using a "
-            "locally hosted LLM (via Ollama)."
+            "Extract gene mutation findings from AML discharge letters using "
+            "an LLM behind an OpenAI-compatible API (e.g. a locally hosted Ollama)."
         ),
         epilog=(
-            "The API key for --host is read from the OPENAI_API_KEY environment variable. "
+            "The API key for --openai-endpoint is read from the OPENAI_API_KEY environment variable. "
             "Ollama itself doesn't need one."
         ),
     )
@@ -38,10 +38,20 @@ def build_parser() -> argparse.ArgumentParser:
         default="llama3.1",
         help="Ollama model tag to use (default: %(default)s)",
     )
-    parser.add_argument(
+    url_group = parser.add_mutually_exclusive_group()
+    url_group.add_argument(
+        "--openai-endpoint",
+        help=(
+            "Base URL of the OpenAI-compatible API, used as given, including any path "
+            f"such as /v1 (default: {DEFAULT_OPENAI_ENDPOINT}, a local Ollama)"
+        ),
+    )
+    url_group.add_argument(
         "--host",
-        default="http://localhost:11434",
-        help="Ollama server host (default: %(default)s)",
+        help=(
+            "Deprecated, use --openai-endpoint instead. Ollama server host; /v1 is appended "
+            "to it to form the --openai-endpoint"
+        ),
     )
     parser.add_argument(
         "--overwrite",
@@ -95,6 +105,14 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
+    if args.host is not None:
+        logger.warning(
+            "--host is deprecated, use --openai-endpoint={}/v1 instead", args.host.rstrip("/")
+        )
+        openai_endpoint = f"{args.host.rstrip('/')}/v1"
+    else:
+        openai_endpoint = args.openai_endpoint or DEFAULT_OPENAI_ENDPOINT
+
     # Read before touching MLflow, so a bad path fails without side effects.
     custom_prompt = None
     if args.system_prompt_file:
@@ -119,7 +137,7 @@ def main() -> None:
         args.input_dir,
         args.output_dir,
         model=args.model,
-        host=args.host,
+        base_url=openai_endpoint,
         overwrite=args.overwrite,
         num_ctx=args.num_ctx,
         num_predict=args.num_predict,

@@ -198,9 +198,11 @@ Results are written as per-letter JSON files and a combined CSV to
 traces (`mlflow.db`, `mlruns/`) also persist in [./aml-llm-extraction](./aml-llm-extraction).
 
 By default, the job talks to an Ollama instance on the Docker host at
-`http://host.docker.internal:11434` using the `medgemma:27b` model. Override the
+`http://host.docker.internal:11434/v1` using the `medgemma:27b` model. Override the
 `AML_LLM_EXTRACTION_*` env vars (see [compose.aml-llm-extraction.yaml](compose.aml-llm-extraction.yaml))
-to point at a different model, Ollama host, or data folder, or merge in an override
+to point at a different model, OpenAI-compatible endpoint (`AML_LLM_EXTRACTION_OPENAI_ENDPOINT`,
+the full base URL including any `/v1` path; the older `AML_LLM_EXTRACTION_HOST` is
+deprecated but still works, with `/v1` appended), or data folder, or merge in an override
 file as described below to change any other CLI arg.
 
 ## Customize any compose file

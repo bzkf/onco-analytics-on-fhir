@@ -21,6 +21,9 @@ RETRY_TEMPERATURES = [0.0, 0.1, 0.1, 0.1]
 DEFAULT_NUM_CTX = 32000
 DEFAULT_NUM_PREDICT = 16000
 
+# A local Ollama's OpenAI-compatible API, the default for extract-genetics --openai-endpoint.
+DEFAULT_OPENAI_ENDPOINT = "http://localhost:11434/v1"
+
 # Ollama ignores the API key, but the openai client requires a non-empty one.
 DEFAULT_API_KEY = "ollama"
 
@@ -78,7 +81,7 @@ def _call_llm(
     letter: LetterDocument,
     *,
     model: str,
-    host: str,
+    base_url: str,
     prompt_template: str,
     temperature: float,
     num_ctx: int,
@@ -87,7 +90,7 @@ def _call_llm(
 ) -> ExtractionResult:
     # Ollama exposes an OpenAI-compatible API; going through the openai client (rather
     # than the native ollama client) lets mlflow.openai.autolog() trace these calls.
-    client = OpenAI(base_url=f"{host}/v1", api_key=_get_api_key())
+    client = OpenAI(base_url=base_url, api_key=_get_api_key())
     response = client.chat.completions.create(
         model=model,
         messages=[
@@ -109,7 +112,7 @@ def _call_llm(
     )
     content = response.choices[0].message.content
     if content is None:
-        raise ValueError("Ollama returned an empty response")
+        raise ValueError("The LLM returned an empty response")
 
     # The autologged chat span holds the completion as the raw JSON string the model
     # emitted, which the MLflow UI renders as plain text (there is no attribute to tell it
@@ -126,7 +129,7 @@ def extract_genes(
     letter: LetterDocument,
     *,
     model: str,
-    host: str,
+    base_url: str,
     num_ctx: int = DEFAULT_NUM_CTX,
     num_predict: int = DEFAULT_NUM_PREDICT,
     reasoning_effort: ReasoningEffort | None = None,
@@ -144,7 +147,7 @@ def extract_genes(
     result = _call_llm(
         letter,
         model=model,
-        host=host,
+        base_url=base_url,
         prompt_template=prompt.template,
         temperature=RETRY_TEMPERATURES[attempt],
         num_ctx=num_ctx,
@@ -165,7 +168,7 @@ def extract_genes(
         result = _call_llm(
             letter,
             model=model,
-            host=host,
+            base_url=base_url,
             prompt_template=prompt.template,
             temperature=temperature,
             num_ctx=num_ctx,

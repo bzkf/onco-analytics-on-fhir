@@ -151,7 +151,11 @@ uv run extract-genetics --input-dir data/letters --output-dir output
 Options:
 
 - `--model` — Ollama model tag to use (default: `llama3.1`)
-- `--host` — Ollama server URL (default: `http://localhost:11434`)
+- `--openai-endpoint` — base URL of the OpenAI-compatible API, used as given, so include any
+  path such as `/v1` (default: `http://localhost:11434/v1`, a local Ollama). Requests go
+  to `<openai-endpoint>/chat/completions`
+- `--host` — deprecated, use `--openai-endpoint` instead. Ollama server URL, to which `/v1` is
+  appended. Can't be combined with `--openai-endpoint`
 - `--overwrite` — reprocess letters that already have a result file
 - `--num-ctx` — Ollama context window size in tokens (default: `32000`)
 - `--num-predict` — max tokens the model may generate for one response (default: `16000`)
@@ -164,9 +168,9 @@ Options:
 - `--mlflow-tracking-uri` — MLflow tracking URI (default: local `sqlite:///mlflow.db`)
 - `--mlflow-experiment` — MLflow experiment name (default: `extract-genetics`)
 
-If the server behind `--host` requires an API key (e.g. an authenticating proxy or another
+If the server behind `--openai-endpoint` requires an API key (e.g. an authenticating proxy or another
 OpenAI-compatible server), set it via the `OPENAI_API_KEY` environment variable. It is sent
-as a bearer token to `--host`. Ollama itself doesn't need one, so it can be left unset. There
+as a bearer token to `--openai-endpoint`. Ollama itself doesn't need one, so it can be left unset. There
 is deliberately no command-line option, to keep the key out of process listings. With Docker
 Compose, set `AML_LLM_EXTRACTION_API_KEY` instead.
 
