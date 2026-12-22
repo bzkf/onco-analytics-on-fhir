@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.48.1](https://github.com/bzkf/onco-analytics-on-fhir/compare/v2.48.0...v2.48.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** update dependency mlflow to v3.18.0 [security] ([#651](https://github.com/bzkf/onco-analytics-on-fhir/issues/651)) ([02d8139](https://github.com/bzkf/onco-analytics-on-fhir/commit/02d8139e6fe7aa2028b8ff073904d02ee4dccb40))
+
 ## [2.48.0](https://github.com/bzkf/onco-analytics-on-fhir/compare/v2.47.0...v2.48.0) (2026-12-16)
 
 
