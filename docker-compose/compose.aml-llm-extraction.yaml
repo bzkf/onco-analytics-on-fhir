@@ -11,12 +11,16 @@ services:
     user: "${USER_ID:-1000}:${GROUP_ID:-1000}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    environment:
+      OPENAI_API_KEY: ${AML_LLM_EXTRACTION_API_KEY:-}
     entrypoint: ["extract-genetics"]
     command:
       - "--input-dir=/data/input"
       - "--output-dir=/data/output"
       - "--model=${AML_LLM_EXTRACTION_MODEL:-medgemma:27b}"
-      - "--host=${AML_LLM_EXTRACTION_HOST:-http://host.docker.internal:11434}"
+      # AML_LLM_EXTRACTION_HOST is deprecated: still honored, with /v1 appended, when
+      # AML_LLM_EXTRACTION_OPENAI_ENDPOINT is unset.
+      - "--openai-endpoint=${AML_LLM_EXTRACTION_OPENAI_ENDPOINT:-${AML_LLM_EXTRACTION_HOST:-http://host.docker.internal:11434}/v1}"
       - "--num-ctx=${AML_LLM_EXTRACTION_NUM_CTX:-32000}"
       - "--num-predict=${AML_LLM_EXTRACTION_NUM_PREDICT:-16000}"
       - "--mlflow-experiment=${AML_LLM_EXTRACTION_MLFLOW_EXPERIMENT:-extract-genetics}"
