@@ -67,6 +67,48 @@ _LAB_COLUMNS = [
 ]
 
 
+# The only columns of the LLM extraction CSVs that are part of the de-identified export. This is an
+# allowlist so that columns added to the extraction later on aren't exported by accident.
+# Left out on purpose:
+# - source_file: the letter file names contain patient identifiers and the unshifted letter date
+# - account_id: the encounter number
+# - evidence_text and the raw_text of the ELN risk: verbatim quotes from the letters, which may
+#   contain names and unshifted dates
+_LLM_EXTRACTION_METADATA_COLUMNS = [
+    "patient_mrn",
+    "document_date",
+    "letter_status",
+    "template_name",
+    "source_type",
+]
+_GENES_EXPORT_COLUMNS = [
+    *_LLM_EXTRACTION_METADATA_COLUMNS,
+    "gene",
+    "date",
+    "mutated",
+    "variant_detail",
+]
+_KARYOTYPES_EXPORT_COLUMNS = [
+    *_LLM_EXTRACTION_METADATA_COLUMNS,
+    # the karyotype itself, usually as an ISCN string
+    "raw_text",
+    "date",
+    "classification",
+]
+_ELN_RISK_EXPORT_COLUMNS = [
+    *_LLM_EXTRACTION_METADATA_COLUMNS,
+    "date",
+    "risk_category",
+    "classification_version",
+]
+
+
+def _select_export_columns(df: pd.DataFrame, export_columns: list[str]) -> pd.DataFrame:
+    dropped = [column for column in df.columns if column not in export_columns]
+    logger.info(f"Columns not included in the de-identified export: {dropped}")
+    return df[[column for column in export_columns if column in df.columns]]
+
+
 def _format_timestamps(series: pd.Series) -> pd.Series:
     # when writing a CSV in chunks, pandas would format a chunk whose timestamps are all at
     # midnight as dates only ("2024-01-01" instead of "2024-01-01 00:00:00"), so the column
@@ -2272,7 +2314,7 @@ class AMLStudy:
                     )
                     genes_df[col] = genes_df[col] + pd.to_timedelta(DAY_SHIFT, unit="D")
 
-            genes_df = genes_df.drop(columns=["account_id"], errors="ignore")
+            genes_df = _select_export_columns(genes_df, _GENES_EXPORT_COLUMNS)
 
             genes_df.to_csv(de_identified_dir / "aml_genes.csv", index=False)
 
@@ -2313,7 +2355,7 @@ class AMLStudy:
                     )
                     karyotypes_df[col] = karyotypes_df[col] + pd.to_timedelta(DAY_SHIFT, unit="D")
 
-            karyotypes_df = karyotypes_df.drop(columns=["account_id"], errors="ignore")
+            karyotypes_df = _select_export_columns(karyotypes_df, _KARYOTYPES_EXPORT_COLUMNS)
 
             karyotypes_df.to_csv(de_identified_dir / "aml_karyotypes.csv", index=False)
 
@@ -2354,7 +2396,7 @@ class AMLStudy:
                     )
                     eln_risk_df[col] = eln_risk_df[col] + pd.to_timedelta(DAY_SHIFT, unit="D")
 
-            eln_risk_df = eln_risk_df.drop(columns=["account_id"], errors="ignore")
+            eln_risk_df = _select_export_columns(eln_risk_df, _ELN_RISK_EXPORT_COLUMNS)
 
             eln_risk_df.to_csv(de_identified_dir / "aml_eln_risk.csv", index=False)
 
@@ -2801,6 +2843,13 @@ class AMLStudy:
                 sap_medikation["AUFNAHME_DATUM"], format="%Y-%m-%d", errors="coerce"
             )
 
+            columns_to_shift = ["REZEPT_DATUM", "AUFNAHME_DATUM"]
+            if "ENTLASS_DATUM" in sap_medikation.columns:
+                sap_medikation["ENTLASS_DATUM"] = pd.to_datetime(
+                    sap_medikation["ENTLASS_DATUM"], format="mixed", dayfirst=True, errors="coerce"
+                )
+                columns_to_shift.append("ENTLASS_DATUM")
+
             if "REZEPT_ID" not in sap_medikation.columns:
                 logger.warning(
                     "REZEPT_ID column not found in SAP medication data. "
@@ -2815,7 +2864,6 @@ class AMLStudy:
             for column in columns_to_hash:
                 sap_medikation[column] = sap_medikation[column].apply(crypto_hash_nullable)
 
-            columns_to_shift = ["REZEPT_DATUM", "AUFNAHME_DATUM"]
             for column in columns_to_shift:
                 sap_medikation[column] = sap_medikation[column] + pd.to_timedelta(
                     DAY_SHIFT, unit="D"
