@@ -99,11 +99,12 @@ DATA_DICTIONARY = {
         "deceased_boolean": "Boolean flag indicating whether the patient is deceased. True if "
         + "Patient.deceasedBoolean is true or a MII vital status Observation in the FHIR server "
         + "has the code 'T' (deceased)",
-        "deceased_dateTime": "Recorded date/time of patient death. Taken from the OBDS death or "
-        + "vital status data if available, then from Patient.deceasedDateTime and finally from "
-        + "the effective date of the earliest MII vital status Observation with code 'T' "
+        "deceased_dateTime": "Date/time of patient death, in UTC. The earliest of "
+        + "Patient.deceasedDateTime and the OBDS date of death. Only if neither is set, the "
+        + "earliest vital status Observation with code 'T' from the FHIR server or the OBDS data "
         + "(the date the death was documented, not necessarily the date of death)",
-        "deceased": "Derived column: true if deceased_boolean or deceased_dateTime is set",
+        "deceased": "Derived column: true if any source documents the patient as deceased, even "
+        + "if the date of death is unknown and deceased_dateTime is therefore empty",
         "patient_mrn": "Medical Record Number of the patient (Patient ID from Patient.identifier)",
         "birth_date": "Patient birth date",
         "gender": "Administrative gender of the patient",
@@ -267,14 +268,14 @@ def _latest_datetime(*series: pd.Series) -> pd.Series:
     return pd.concat([_to_utc(s) for s in series], axis=1).max(axis=1)
 
 
-def _is_deceased(df: pd.DataFrame) -> pd.Series:
-    # deceased_boolean is missing for most patients: treat that as False, not as unknown.
-    # A plain `deceased_boolean | deceased_dateTime.notna()` evaluates to False when
-    # deceased_boolean is missing, even if a deceased_dateTime is set.
-    return (
-        df["deceased_boolean"].astype("boolean").fillna(False).astype(bool)
-        | df["deceased_dateTime"].notna()
-    )
+def _earliest_datetime(*series: pd.Series) -> pd.Series:
+    # the earliest of the given datetimes per row, ignoring missing values
+    return pd.concat([_to_utc(s) for s in series], axis=1).min(axis=1)
+
+
+def _is_true(series: pd.Series) -> pd.Series:
+    # deceased_boolean is missing for most patients: treat that as False, not as unknown
+    return series.astype("boolean").fillna(False).astype(bool)
 
 
 class AMLStudy:
@@ -412,8 +413,8 @@ class AMLStudy:
         )
         merged_df = merged_df.drop_duplicates()
 
-        # merging deceased columns into one column 'deceased' (true if deceased_dateTime
-        # is set OR deceased_boolean is true)
+        # merging deceased columns into one column 'deceased'. Every source can only add
+        # deaths: a patient documented as deceased anywhere is never reset to alive.
 
         if "deceased_boolean" not in merged_df.columns:
             merged_df["deceased_boolean"] = False
@@ -424,13 +425,15 @@ class AMLStudy:
         if "diagnosis_onsetDateTime" not in merged_df.columns:
             merged_df["diagnosis_onsetDateTime"] = pd.NaT
 
-        merged_df["deceased_dateTime"] = pd.to_datetime(
-            merged_df["deceased_dateTime"], format="ISO8601", errors="raise"
+        # evaluated before parsing: an unparseable date still means the patient is deceased
+        merged_df["deceased"] = (
+            _is_true(merged_df["deceased_boolean"]) | merged_df["deceased_dateTime"].notna()
         )
+        merged_df["deceased_dateTime"] = _to_utc(merged_df["deceased_dateTime"])
 
         merged_df = self.join_fhir_vitalstatus(merged_df)
 
-        merged_df["deceased"] = _is_deceased(merged_df)
+        merged_df["deceased"] |= _is_true(merged_df["deceased_boolean"])
 
         existing_mrns = set(merged_df["patient_mrn"].dropna().unique())
 
@@ -448,14 +451,11 @@ class AMLStudy:
                     "cause_of_death",
                 ],
             )
-            obds_deaths_df["death_dateTime"] = pd.to_datetime(
-                obds_deaths_df["death_dateTime"], format="ISO8601", errors="coerce"
-            )
-            obds_deaths_df = (
-                obds_deaths_df[obds_deaths_df["death_dateTime"].notna()]
-                .sort_values("death_dateTime")
-                .drop_duplicates(subset=["patient_mrn"], keep="last")
-            )
+            obds_deaths_df["death_dateTime"] = _to_utc(obds_deaths_df["death_dateTime"])
+            # deaths without a date are kept, as the patient is deceased nonetheless
+            obds_deaths_df = obds_deaths_df.sort_values(
+                "death_dateTime", na_position="last"
+            ).drop_duplicates(subset=["patient_mrn"], keep="first")
             obds_deaths_df = obds_deaths_df[obds_deaths_df["patient_mrn"].isin(existing_mrns)]
             merged_df = merged_df.merge(
                 obds_deaths_df,
@@ -463,11 +463,10 @@ class AMLStudy:
                 how="left",
             )
 
-            death_mask = merged_df["death_dateTime"].notna()
-            merged_df.loc[death_mask, "deceased_dateTime"] = merged_df.loc[
-                death_mask, "death_dateTime"
-            ]
-            merged_df["deceased"] = _is_deceased(merged_df)
+            merged_df["deceased"] |= merged_df["patient_mrn"].isin(obds_deaths_df["patient_mrn"])
+            merged_df["deceased_dateTime"] = _earliest_datetime(
+                merged_df["deceased_dateTime"], merged_df["death_dateTime"]
+            )
             merged_df = merged_df.drop(columns=["death_dateTime"])
 
         obds_vitalstatus_path = os.path.join(self.output_dir, "df_obds_vitalstatus.csv")
@@ -482,37 +481,25 @@ class AMLStudy:
 
             deceased_vs_df = (
                 vitalstatus_df[vitalstatus_df["vitalstatus_code"] == "T"]
-                .assign(
-                    effective_dateTime=lambda df: pd.to_datetime(
-                        df["effective_dateTime"], errors="coerce"
-                    )
-                )
-                .dropna(subset=["effective_dateTime"])
-                .sort_values("effective_dateTime")
-                .drop_duplicates(subset=["patient_mrn"], keep="last")
-                .rename(columns={"effective_dateTime": "vs_death_dateTime"})[
-                    ["patient_mrn", "vs_death_dateTime"]
+                .assign(effective_dateTime=lambda df: _to_utc(df["effective_dateTime"]))
+                # the earliest documentation of the death is the closest to the date of death
+                .sort_values("effective_dateTime", na_position="last")
+                .drop_duplicates(subset=["patient_mrn"], keep="first")
+                .rename(columns={"effective_dateTime": "obds_vs_death_dateTime"})[
+                    ["patient_mrn", "obds_vs_death_dateTime"]
                 ]
             )
             deceased_vs_df = deceased_vs_df[deceased_vs_df["patient_mrn"].isin(existing_mrns)]
-            if not deceased_vs_df.empty:
-                merged_df = merged_df.merge(deceased_vs_df, on="patient_mrn", how="left")
-                death_mask = merged_df["vs_death_dateTime"].notna()
-                merged_df.loc[death_mask, "deceased_dateTime"] = merged_df.loc[
-                    death_mask, "vs_death_dateTime"
-                ]
-                merged_df["deceased"] = _is_deceased(merged_df)
-                merged_df = merged_df.drop(columns=["vs_death_dateTime"])
+            merged_df = merged_df.merge(deceased_vs_df, on="patient_mrn", how="left")
+            merged_df["deceased"] |= merged_df["patient_mrn"].isin(deceased_vs_df["patient_mrn"])
+            merged_df["vs_death_dateTime"] = _earliest_datetime(
+                merged_df["vs_death_dateTime"], merged_df["obds_vs_death_dateTime"]
+            )
+            merged_df = merged_df.drop(columns=["obds_vs_death_dateTime"])
 
-            # coerce timestamp due to:
-            # OutOfBoundsDatetime: Out of bounds nanosecond timestamp: 9999-12-31
             follow_up_df = (
                 vitalstatus_df[vitalstatus_df["vitalstatus_code"] == "L"]
-                .assign(
-                    effective_dateTime=lambda df: pd.to_datetime(
-                        df["effective_dateTime"], errors="coerce", format="ISO8601"
-                    )
-                )
+                .assign(effective_dateTime=lambda df: _to_utc(df["effective_dateTime"]))
                 .dropna(subset=["effective_dateTime"])
                 .sort_values("effective_dateTime")
                 .drop_duplicates(subset=["patient_mrn"], keep="last")
@@ -530,6 +517,13 @@ class AMLStudy:
                 merged_df["obds_last_follow_up_datetime"],
             )
             merged_df = merged_df.drop(columns=["obds_last_follow_up_datetime"])
+
+        # the vital status dates are when the death was documented, which may be long after the
+        # actual date of death, so they are only a fallback if no source has a date of death
+        merged_df["deceased_dateTime"] = merged_df["deceased_dateTime"].fillna(
+            merged_df["vs_death_dateTime"]
+        )
+        merged_df = merged_df.drop(columns=["vs_death_dateTime"])
 
         merged_df.to_csv(os.path.join(self.output_dir, "aml_all_patients.csv"), index=False)
 
@@ -602,9 +596,8 @@ class AMLStudy:
         """
         Marks patients as deceased if any of their MII vital status Observations has the code
         'T' (Patient verstorben). The effective date of these Observations is when the vital
-        status was documented, not the date of death, so it is only used as the
-        deceased_dateTime if no other source has one. The OBDS data joined later takes
-        precedence over it as well.
+        status was documented, not the date of death, so it is returned separately as
+        vs_death_dateTime, to be used only if no source has an actual date of death.
 
         The latest Observation with the code 'L' (Patient lebt) is set as the
         last_follow_up_datetime. If the OBDS vital status data has one as well, the later of
@@ -625,9 +618,9 @@ class AMLStudy:
             .rename(
                 columns={
                     "observation_patient_reference": "condition_patient_reference",
-                    "effective_dateTime": "fhir_vs_death_dateTime",
+                    "effective_dateTime": "vs_death_dateTime",
                 }
-            )[["condition_patient_reference", "fhir_vs_death_dateTime"]]
+            )[["condition_patient_reference", "vs_death_dateTime"]]
         )
 
         follow_up_vs_df = (
@@ -657,27 +650,13 @@ class AMLStudy:
                 follow_up_vs_df, on="condition_patient_reference", how="left"
             )
 
-        if deceased_vs_df.empty:
-            return merged_df
-
         merged_df = merged_df.merge(deceased_vs_df, on="condition_patient_reference", how="left")
         # the merge result is NaN (not False) for patients without a vital status Observation
         is_deceased_in_vs = merged_df["condition_patient_reference"].isin(
             deceased_vs_df["condition_patient_reference"]
         )
-        merged_df["deceased_boolean"] = (
-            merged_df["deceased_boolean"].astype("boolean").fillna(False).astype(bool)
-            | is_deceased_in_vs
-        )
-        date_mask = (
-            merged_df["deceased_dateTime"].isna() & merged_df["fhir_vs_death_dateTime"].notna()
-        )
-        # `where` instead of `.loc` assignment, as the two columns may differ in time zone
-        # awareness, which a `.loc` assignment into a datetime64 column rejects
-        merged_df["deceased_dateTime"] = merged_df["deceased_dateTime"].where(
-            ~date_mask, merged_df["fhir_vs_death_dateTime"]
-        )
-        return merged_df.drop(columns=["fhir_vs_death_dateTime"])
+        merged_df["deceased_boolean"] = _is_true(merged_df["deceased_boolean"]) | is_deceased_in_vs
+        return merged_df
 
     def extract_encounters(self, patient_list):
         patient_df = pd.read_csv(
