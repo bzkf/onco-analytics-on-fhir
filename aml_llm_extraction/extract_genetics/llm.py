@@ -1,3 +1,4 @@
+import os
 from typing import Literal
 
 import mlflow
@@ -19,6 +20,12 @@ RETRY_TEMPERATURES = [0.0, 0.1, 0.1, 0.1]
 # extract-genetics --num-ctx/--num-predict for models with different context limits.
 DEFAULT_NUM_CTX = 32000
 DEFAULT_NUM_PREDICT = 16000
+
+# A local Ollama's OpenAI-compatible API, the default for extract-genetics --openai-endpoint.
+DEFAULT_OPENAI_ENDPOINT = "http://localhost:11434/v1"
+
+# Ollama ignores the API key, but the openai client requires a non-empty one.
+DEFAULT_API_KEY = "ollama"
 
 DEFAULT_PROMPT_URI = f"prompts:/{PROMPT_NAME}@latest"
 
@@ -63,11 +70,18 @@ def _is_empty_result(result: ExtractionResult) -> bool:
     return not result.genes and not result.karyotypes and not result.eln_risk
 
 
+def _get_api_key() -> str:
+    # Read from the environment here rather than passed through extract_genes(), since
+    # @mlflow.trace records that function's arguments and would store the key in the trace.
+    # `or` also covers a variable that is set but empty, as docker compose does by default.
+    return os.environ.get("OPENAI_API_KEY") or DEFAULT_API_KEY
+
+
 def _call_llm(
     letter: LetterDocument,
     *,
     model: str,
-    host: str,
+    base_url: str,
     prompt_template: str,
     temperature: float,
     num_ctx: int,
@@ -76,7 +90,7 @@ def _call_llm(
 ) -> ExtractionResult:
     # Ollama exposes an OpenAI-compatible API; going through the openai client (rather
     # than the native ollama client) lets mlflow.openai.autolog() trace these calls.
-    client = OpenAI(base_url=f"{host}/v1", api_key="ollama")
+    client = OpenAI(base_url=base_url, api_key=_get_api_key())
     response = client.chat.completions.create(
         model=model,
         messages=[
@@ -98,7 +112,7 @@ def _call_llm(
     )
     content = response.choices[0].message.content
     if content is None:
-        raise ValueError("Ollama returned an empty response")
+        raise ValueError("The LLM returned an empty response")
 
     # The autologged chat span holds the completion as the raw JSON string the model
     # emitted, which the MLflow UI renders as plain text (there is no attribute to tell it
@@ -115,7 +129,7 @@ def extract_genes(
     letter: LetterDocument,
     *,
     model: str,
-    host: str,
+    base_url: str,
     num_ctx: int = DEFAULT_NUM_CTX,
     num_predict: int = DEFAULT_NUM_PREDICT,
     reasoning_effort: ReasoningEffort | None = None,
@@ -133,7 +147,7 @@ def extract_genes(
     result = _call_llm(
         letter,
         model=model,
-        host=host,
+        base_url=base_url,
         prompt_template=prompt.template,
         temperature=RETRY_TEMPERATURES[attempt],
         num_ctx=num_ctx,
@@ -154,7 +168,7 @@ def extract_genes(
         result = _call_llm(
             letter,
             model=model,
-            host=host,
+            base_url=base_url,
             prompt_template=prompt.template,
             temperature=temperature,
             num_ctx=num_ctx,
