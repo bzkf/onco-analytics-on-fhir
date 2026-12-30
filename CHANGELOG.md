@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.48.1](https://github.com/bzkf/onco-analytics-on-fhir/compare/v2.48.0...v2.48.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* corrected death extraction ([#650](https://github.com/bzkf/onco-analytics-on-fhir/issues/650)) ([6bd06b5](https://github.com/bzkf/onco-analytics-on-fhir/commit/6bd06b5b343a9a8dc4c3eaed22da4d47b2449ec5))
+* **deps:** update dependency mlflow to v3.18.0 [security] ([#651](https://github.com/bzkf/onco-analytics-on-fhir/issues/651)) ([02d8139](https://github.com/bzkf/onco-analytics-on-fhir/commit/02d8139e6fe7aa2028b8ff073904d02ee4dccb40))
+* limit exported columns for gene/karyotype/eln ([#654](https://github.com/bzkf/onco-analytics-on-fhir/issues/654)) ([e10fafe](https://github.com/bzkf/onco-analytics-on-fhir/commit/e10fafec0bd7a5b7004746c1df344e1cdc237965))
+
+
+### Miscellaneous Chores
+
+* **deps:** update dependency sqlparse to v0.6.1 [security] ([#653](https://github.com/bzkf/onco-analytics-on-fhir/issues/653)) ([0b55f76](https://github.com/bzkf/onco-analytics-on-fhir/commit/0b55f7644fbbd0faa383cc5762e4bd83b797e1b4))
+
 ## [2.48.0](https://github.com/bzkf/onco-analytics-on-fhir/compare/v2.47.0...v2.48.0) (2026-12-16)
 
 
