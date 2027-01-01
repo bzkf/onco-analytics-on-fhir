@@ -256,7 +256,7 @@ requires-dist = [
     { name = "s3fs", specifier = "==2026.7.0" },
     { name = "seaborn", specifier = "==0.13.2" },
     { name = "statsmodels", specifier = "==0.15.0" },
-    { name = "typed-settings", extras = ["cattrs", "dotenv"], specifier = "==25.3.0" },
+    { name = "typed-settings", extras = ["cattrs", "dotenv"], specifier = "==26.1.0" },
     { name = "xlsxwriter", specifier = "==3.2.9" },
 ]
 
@@ -3570,11 +3570,11 @@ wheels = [
 
 [[package]]
 name = "typed-settings"
-version = "25.3.0"
+version = "26.1.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/30/19/a8155d9f411ed7cb4a5f510a6c37ac09ea6065542c597c23d0a88ec2fbed/typed_settings-25.3.0.tar.gz", hash = "sha256:865eb52c3184f467705645a1e58db9d719e08b9d7957448a2ad8cbbc22ed21a6", size = 3492969, upload-time = "2025-11-29T22:10:25.768Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/16/77a76793dd600c2df4fab91b26b5f15f121eeea7b86ba46edd4c13a7957b/typed_settings-26.1.0.tar.gz", hash = "sha256:ebd8fbcf8d314f922a7f0307f622a482dc3a6eacdef6ea644d39a4dc2a41b049", size = 3530814, upload-time = "2026-11-05T19:20:36.329Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8b/9e/d01ef2bed8e995bbdeeb5307a571729a10545de4a6f8f06d9175fc7a1978/typed_settings-25.3.0-py3-none-any.whl", hash = "sha256:8fe578c84ae2e44f6e8bdde256d2449fbff45f47dca3c4092aeee03900efc12c", size = 63962, upload-time = "2025-11-29T22:10:23.77Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/83/6c905979732f743ab150cf71bc9d223272172621b5e6b1ecf9359ae9d15d/typed_settings-26.1.0-py3-none-any.whl", hash = "sha256:7f6504e0aea41668b6cac4d3d6b72047302e063084acd23c97dcb69247c7c702", size = 65691, upload-time = "2026-11-05T19:20:34.997Z" },
 ]
 
 [package.optional-dependencies]
