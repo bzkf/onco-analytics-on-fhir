@@ -1,6 +1,6 @@
 services:
   opal:
-    image: docker.io/obiba/opal:5.7.6@sha256:0483560a3084d43a687037b84f5c72249bf337a4bcb69b6ae50eac2fb4afd18f
+    image: docker.io/obiba/opal:6.3.1@sha256:3beaeb30d59369ab7624e9a42b9b9cb815f2c5d21f30c75c130bc6599d1a9ca4
     restart: unless-stopped
     ipc: none
     security_opt:
