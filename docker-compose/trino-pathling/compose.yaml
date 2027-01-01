@@ -1,6 +1,6 @@
 services:
   trino:
-    image: docker.io/trinodb/trino:479@sha256:6af989b0846d5cc48d8b4aa4e46036cd0d766910b671e076bf756e19ff6fcd58
+    image: docker.io/trinodb/trino:484@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
     ipc: none
     security_opt:
       - "no-new-privileges:true"
